@@ -20,12 +20,15 @@ else into its output.**
   first.
 - Seen 1×.
 
-**Exploding activations in fp16/bf16 are tested in fp32 first.**
-- Rerun in float32 (`torch.set_default_dtype(torch.float32)` in
-  `RunModel.__init__`). If fp32 is fine, the bug is overflow or the scale,
-  not the logic. Use `DV_DEBUG_LAYERS` to find the first bad layer
-  ([Debugging numerics](docs/subsystems/model-execution.md#debugging-numerics)).
-- Seen 1×.
+**A precision experiment changes the model and KV cache together.**
+- PR #1's original float32 recipe changed only the PyTorch default. The
+  local review reproduced a decode crash: float32 queries met a bf16 KV
+  cache, whose dtype comes from `hf_config.torch_dtype`.
+- Set that HF config field before model initialization so both allocations
+  agree. A better float32 result is evidence to investigate precision, not
+  proof that the logic is correct. See
+  [Debugging numerics](docs/subsystems/model-execution.md#debugging-numerics).
+- Seen 1× (2026-11-28).
 
 ## Batching
 

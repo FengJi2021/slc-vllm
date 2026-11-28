@@ -27,10 +27,14 @@ over shared memory (`write_shm` / `loop`).
 
 ## Model
 
-`Qwen3ForCausalLM_V2` in [qwen3_v2.py](../../dvllm/models/qwen3_v2.py)
-(`TransfomerBlock` → `Qwen3Model` → `Qwen3ForCausalLM_V2`). Long prefills on
-MPS/CPU go through `_chunked_attention`, which masks each query chunk
-against the full key history.
+The active model is `Qwen3ForCausalLM_V2` in
+[qwen3_v2.py](../../dvllm/models/qwen3_v2.py). Its forward path is `Qwen3ForCausalLM_V2` → `Qwen3Model` →
+`TransfomerBlock.forward` → `self.attn` (`layers.attention.Attention`).
+On MPS, the block requests chunking when the flattened prefill length
+exceeds `chunked_threshold` (4096 by default); `Attention` implements it in
+`_fallback_chunked_prefill_sequence`, masking each query chunk against the
+full key history. The normal MPS config caps context at 2048 tokens, so a
+single request with that config does not reach the default threshold.
 
 ## Attention backends
 
@@ -39,10 +43,13 @@ against the full key history.
 | CUDA + flash-attn | `flash_attn_varlen_func` | `flash_attn_with_kvcache` | Triton `store_kvcache` |
 | MPS / CPU | `F.scaled_dot_product_attention`, chunked for long prompts | SDPA over the gathered cache | Python loop per token |
 
-Both live in [layers/attention.py](../../dvllm/layers/attention.py) and the
-model's `_sdpa` / `_chunked_attention`. A change to one row is checked
-against the other. The per-token Python KV write is the main MPS prefill
-cost today.
+These backends live in [layers/attention.py](../../dvllm/layers/attention.py).
+Without flash-attn, CUDA also uses the SDPA fallback; its KV write uses
+Triton when available. The model's `_sdpa`, `_debug_sdpa` and
+`_chunked_attention` helpers are outside the active forward path. A change
+to one device path is checked against the others. The per-token Python KV
+write is a candidate for MPS prefill optimization; quantify its cost with
+profiling before attributing latency to it.
 
 ## Sampling
 
@@ -57,19 +64,35 @@ When output is nonsense or NaN:
 
 1. Run `test/parity.py` to confirm the model diverges from the reference,
    and on which prompt.
-2. Turn on per-layer checks for a range of layers:
-   `DV_DEBUG_LAYERS="0-5" uv run python test/parity.py --device mps 2>&1 | grep -E "WARNING|NaN|Inf"`.
-   `_debug_sdpa` computes mean/std/min/max of `q`, `k`, `v` and the
-   attention scores (`sc`) and logs `[WARNING] <name> attention range is
-   abnormal` when one falls outside `_attention_range_checker`'s bounds
-   (uncomment its `logger.debug` line for the raw numbers). Move the range
-   deeper until you find the first bad layer.
-3. Exploding scores (`sc` max past ~88 overflows `exp` in fp16) mean
-   overflow or a wrong scale. Rerun in float32
-   (`torch.set_default_dtype(torch.float32)` in `RunModel.__init__`): if
-   fp32 is fine, the bug is precision or the scale (`1/sqrt(head_dim)`),
-   not the logic. Large `q`/`k` after the norms point at `RMSNorm` or the
-   weights.
+2. Enable the existing NaN/Inf checks on selected layers, keeping the
+   complete output and exit status:
+
+   ```shell
+   DV_DEBUG_LAYERS="0-5" uv run python test/parity.py --device mps
+   ```
+
+   `TransfomerBlock.forward` checks its input hidden states and projected
+   `q`, `k`, `v` before Q/K normalization. It logs errors when those tensors
+   contain NaN/Inf. A clean log does not establish numerical correctness:
+   these checks do not measure attention scores, ranges, or finite output
+   drift. Move the selected range deeper to narrow down a nonfinite tensor.
+   For score or cache diagnostics, instrument `Attention.forward` and its
+   active fallback helpers; `_debug_sdpa` is not called by this path.
+3. Compare with float32 on CPU or MPS. In a temporary local edit to
+   `RunModel.__init__`, set `hf_config.torch_dtype = torch.float32`
+   immediately before the existing
+   `torch.set_default_dtype(hf_config.torch_dtype)` call. This makes the
+   model initialization and `allocate_kv_cache` both use float32; changing
+   only the PyTorch default leaves the cache at the checkpoint dtype and
+   crashes decode. Run `test/parity.py` again on the same device: it loads
+   the HF reference with the engine model's dtype. Check that the model
+   parameters and `model_runner.kv_cache.dtype` are both float32, then
+   revert the temporary edit after diagnosis. Float32 uses more memory.
+
+   If float32 behaves better, investigate precision, scaling and dtype
+   conversions; this comparison alone does not rule out a logic bug. SDPA
+   uses a stable softmax, so a large raw score alone does not prove that
+   attention overflowed.
 4. `tools/get_params.py` lists the checkpoint's weight names and shapes, to
    check them against the model's parameters.
 
