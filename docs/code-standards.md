@@ -35,7 +35,11 @@ review a change to one subsystem is in the
 ## Acceptance
 
 A PR says which checks ran and what they printed. A check that wasn't run is
-listed as not run, never left out.
+listed as not run, never left out. Keep the detailed execution record
+local; the public review summarizes relevant verification and material
+coverage gaps using the [review report template](../.claude/skills/repo-review/references/review.md#9-write-the-record).
+Local cleanup, temporary files, session history and permission diagnostics
+are not PR findings.
 
 1. Fatal lint passes.
 2. `test/parity.py` passes (CI runs CPU; run MPS locally when MPS code changed).

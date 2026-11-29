@@ -143,11 +143,29 @@ Comments name functions, not line numbers.
 
 ## 9. Write the record
 
-When the maintainer authorizes publishing a review, put the record on the
-PR under the review agent's identity and give the maintainer its link. A
-local console verdict alone is not a delivered review. If publishing has
-not been authorized, show the full record locally and make clear that it
-has not been posted. Exclude private memory proposals from the PR comment.
+Keep two outputs: a concise public review for the PR and a full execution
+record on the maintainer's machine. When publishing is authorized, post
+only the public review under the agent's identity and return its link. A
+local console verdict alone is not a delivered review.
+
+The public review contains the reviewed head, verdict, actionable findings,
+verification results and material coverage gaps. For each finding, give
+severity, repo-relative file:line, failure scenario, evidence and the
+required correction. Mark unverified findings explicitly. Keep routine
+verification concise; include numbers when they substantiate a finding or
+acceptance criterion.
+
+Keep local paths, temporary files, worktree/session identifiers, process
+cleanup, permission diagnostics, dependency-environment housekeeping,
+previous-run history and proposed memory out of the PR comment. The agent
+and its coordinator own their execution environment; do not give the PR
+author cleanup chores. If an operational failure blocks a required check,
+state the missing verification and its consequence publicly, with the
+internal cause in the local record.
+
+Do not say "nothing was posted" in text intended for publication. The
+coordinator must extract the public section explicitly and refuse malformed
+reports rather than falling back to posting the complete execution log.
 
 ### Discussion and follow-up
 
@@ -169,25 +187,41 @@ The local review coordinator implements polling, posting and discussion
 handling. This skill describes the policy; it does not start a watcher or
 make automatic replies by itself.
 
+Return these sections in order. The coordinator publishes the contents of
+`Public review` only, headed `Review`; the other sections stay local. The
+public verdict is one of `ready`, `changes needed`, `stopped for the
+maintainer`, or `stale` (put any explanation in Findings or Limitations).
+The public section has only the three headings shown and no preamble;
+keep it under 6000 characters.
+
 ```markdown
-Reviewed at <head sha> merged onto <base> @ <base sha>.
+## Public review
+Commit: `<head sha>`
+**Verdict**: ready
 
-**Ran**
-- fatal lint: 0
-- parity cpu: 3/3 ok (10/10, 32/32, 27/32)
-- parity mps: ...
-- server smoke cpu: exit 0
-- break checks: reverted <fix> → parity FAIL on prompt 2 at token 4; swapped K/V → FAIL; ...
+### Findings
+No blocking findings found.
 
-**Not run**
-- parity cuda: no CUDA machine
-- ...
+### Verification
+- CPU and MPS parity passed.
+- MPS server smoke passed.
+- Corrected float32 recipe passed on CPU and MPS.
+- The previous recipe reproduced the reported dtype failure.
 
-**Findings** (most severe first; each with how to reproduce)
-1. ...
+### Limitations
+- CUDA and multi-GPU execution were not tested.
 
-**Verdict**: ready / changes needed / stopped for the maintainer (harm: <line>)
+## Local execution record
+Reviewed head and base SHAs; actual commands, results and relevant output;
+mutation checks; every check not run and its reason; execution and cleanup
+notes. Distinguish evidence from this run from prior reports.
+
+## Proposed memory
+none
 ```
+
+This is a layout example, not a list of results to copy. Report only what
+was actually verified; a blocked required check cannot support `ready`.
 
 ## Merge
 
