@@ -57,6 +57,13 @@ run** and go in the PR description.
 - **Keep it readable.** This is also a learning codebase: prefer a clear
   implementation with a comment on *why* over a clever one.
 
+## Reviews
+
+Reviews run locally on the maintainer's machine, never in GitHub Actions. A
+full review (`/repo-review review`, with MPS) runs only for PRs whose CI is
+green and that the maintainer approves (`local-review` label or a `/review`
+comment). The maintainer merges.
+
 ## After a change
 
 If you learned something a future change would otherwise get wrong, add it to

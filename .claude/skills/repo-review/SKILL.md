@@ -54,8 +54,15 @@ Then pick the mode from the arguments. With no arguments, ask which mode.
   closing, labelling or filing an issue happens only when the user asked
   for it in this session. Never merge unprompted.
 - **Work in your own checkout.** Use `git worktree add --detach` under the
-  scratchpad for a PR head; don't switch the user's working branch or touch
-  their uncommitted files.
+  scratchpad for a PR head (the local queue prepares one for you); don't
+  switch the user's working branch or touch their uncommitted files.
+
+## Where it runs
+
+Locally, on the maintainer's machine. A full `review` runs only for PRs
+whose CI is green and that the maintainer approves, queued by the
+maintainer's local review agent, or when the maintainer types the command.
+Step 1 (look for harm) always comes before running any of the PR's code.
 
 ## Repo-specific checks (from AGENTS.md)
 
