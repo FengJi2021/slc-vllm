@@ -248,7 +248,8 @@ print(llm.generate([prompt], SParams(temperature=0.7, max_tokens=128))[0]["text"
 ### Correctness check
 
 Compares dvllm's greedy output with Hugging Face transformers on the same
-model. Run it after any change to the engine, layers or model:
+model, including multi-block prompts and decode across a KV-block boundary.
+Run it after any change to the engine, layers or model:
 
 ```shell
 uv run python test/parity.py --device mps     # or cpu / cuda
@@ -262,17 +263,19 @@ uv run python tools/get_params.py --model ~/huggingface/Qwen3-0.6B/model.safeten
 
 ### Throughput benchmark
 
-Measures prefill and decode throughput over several batch sizes (average,
-min and max over several trials):
+Measures prefill and decode throughput for one sequence, averaging several
+trials after warmup:
 
 ```shell
-python test/benchmark.py                 # default sweep on auto device
-python test/benchmark.py --device mps
-python test/benchmark.py --batch-sizes 1,2,4,8 --trials 3 --max-tokens 128
+uv run python test/benchmark.py                 # batch size 1 on auto device
+uv run python test/benchmark.py --device mps --trials 3 --max-tokens 128
 ```
 
-On MPS the default KV cache only reserves a few blocks. Use `--kv-blocks` to
-raise it so larger batches fit.
+Larger batches can be requested with `--batch-sizes`, but their output is
+not validated and known batching bugs apply. Such rows are labelled
+`UNVALIDATED` and must not be used as serving-throughput claims. Prefix-cache
+hashes are cleared between trials. On MPS the default KV cache reserves only
+a few blocks; `--kv-blocks` raises that budget when testing larger inputs.
 
 ### Debugging
 

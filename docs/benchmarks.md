@@ -9,11 +9,16 @@ number, in the same PR.
 Warm runs only (exclude model load and the first iteration), same model
 weights and dtype, nothing else heavy running on the machine.
 
-**dvllm, engine only** (prefill and decode tok/s over batch sizes):
+**dvllm, engine only** (prefill and decode tok/s, batch size 1):
 
 ```shell
-uv run python test/benchmark.py --device mps --batch-sizes 1,2,4 --trials 3 --max-tokens 128
+uv run python test/benchmark.py --device mps --batch-sizes 1 --trials 3 --max-tokens 128
 ```
+
+The default is one sequence, with prefix hashes cleared between trials.
+Explicit larger batch sizes are diagnostic only: batched prefill and
+sampling have known correctness limits. The benchmark labels those rows
+`UNVALIDATED`; do not use them as serving-throughput or speedup claims.
 
 **dvllm, through the server** (TTFT and decode tok/s for one request, as a
 client sees it):

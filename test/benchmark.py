@@ -6,9 +6,13 @@ Measures prefill and decode throughput across several batch sizes, running
 multiple trials per configuration and reporting the average (plus min/max).
 
 Usage:
-    python test/benchmark.py                 # default sweep on auto device
+    python test/benchmark.py                 # batch size 1 on auto device
     python test/benchmark.py --device mps
     python test/benchmark.py --batch-sizes 1,2,4,8 --trials 3 --max-tokens 128
+
+Batch sizes above 1 exercise known-incorrect batched paths and are printed
+as UNVALIDATED. They are diagnostic timings, not serving-throughput claims.
+Prefix-cache hashes are cleared between trials to measure fresh prefill.
 
 Notes on MPS:
   * KV cache is block-paged. Each sequence needs ceil(prompt_len / block_size)
@@ -88,6 +92,7 @@ def run_trial(llm, prompts, max_tokens, device):
 
     RunModel.run = timed_run
     try:
+        llm.scheduler.block_manager.hash_to_block_id.clear()
         outs = llm.generate(prompts, sp, use_tqdm=False)
     finally:
         RunModel.run = orig_run
@@ -106,7 +111,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default=os.path.expanduser("~/huggingface/Qwen3-0.6B/"))
     ap.add_argument("--device", default="auto", choices=["auto", "mps", "cpu", "cuda"])
-    ap.add_argument("--batch-sizes", default="1,2,4,8")
+    ap.add_argument("--batch-sizes", default="1",
+                    help="default: 1; larger batches report UNVALIDATED diagnostic timings")
     ap.add_argument("--trials", type=int, default=3)
     ap.add_argument("--warmup-trials", type=int, default=1)
     ap.add_argument("--prompt-len", type=int, default=32)
@@ -125,6 +131,10 @@ def main():
 
     device = pick_device(args.device)
     batch_sizes = [int(x) for x in args.batch_sizes.split(",") if x.strip()]
+    if not batch_sizes or any(bs < 1 for bs in batch_sizes):
+        ap.error("batch-sizes must contain positive integers")
+    if any(bs > 1 for bs in batch_sizes):
+        print("# WARNING: batches >1 are UNVALIDATED; known batched correctness bugs apply.")
 
     print(f"# dvllm throughput benchmark")
     print(f"# model      : {args.model}")
@@ -183,7 +193,7 @@ def main():
 
     header = (
         f"{'batch':>5} | {'prefill tok/s':>13} | {'decode tok/s':>12} | "
-        f"{'decode ms/step':>14} | {'total tok/s':>11}"
+        f"{'decode ms/step':>14} | {'total tok/s':>11} | {'validation':>15}"
     )
     print(header)
     print("-" * len(header))
@@ -222,7 +232,8 @@ def main():
 
         print(
             f"{bs:>5} | {fmt(prefill_tps):>13} | {fmt(decode_tps):>12} | "
-            f"{fmt(decode_ms):>14} | {fmt(total_tps):>11}"
+            f"{fmt(decode_ms):>14} | {fmt(total_tps):>11} | "
+            f"{'UNVALIDATED' if bs > 1 else 'single sequence':>15}"
         )
 
     print()
