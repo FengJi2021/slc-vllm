@@ -30,6 +30,18 @@ else into its output.**
   [Debugging numerics](docs/subsystems/model-execution.md#debugging-numerics).
 - Seen 1× (2026-11-28).
 
+## Cache coverage
+
+**A paged-cache correctness gate must cross a block boundary.**
+- PR #3's review truncated decode history to its first block. The old
+  short-prompt parity suite still passed because no case needed a second
+  block. `test/parity.py` now includes a 250-token prompt whose decode must
+  cross the boundary and a 773-token prompt spanning four blocks.
+- Require generated tokens past the boundary; a reference that ends early
+  must not silently count as coverage. Check the gate with the truncated
+  history mutation as well as the unmodified model.
+- Seen 1× (2026-12-02).
+
 ## Batching
 
 **A path that runs one sequence correctly isn't correct for a batch until a

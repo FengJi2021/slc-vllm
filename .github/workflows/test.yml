@@ -44,6 +44,9 @@ jobs:
       - name: Install
         run: uv sync --frozen --group dev
 
+      - name: Unit tests
+        run: uv run python -m unittest discover -s test -p 'test_*.py'
+
       - name: Cache model
         uses: actions/cache@v4
         with:
