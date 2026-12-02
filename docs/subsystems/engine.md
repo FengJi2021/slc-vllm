@@ -38,16 +38,28 @@ Turns prompts into token sequences, one `step()` at a time. Source:
 (the server's `--kv-blocks`); else at most 4 blocks on MPS and 64 on CPU.
 `Config.__post_init__` also caps MPS at `max_num_seqs=16`,
 `max_num_batched_tokens=2048` and `max_model_len=2048`.
+CUDA sizing subtracts current device use, the warmup's transient allocation
+peak, and headroom of 5% of total VRAM capped at 1 GiB. If that leaves less
+than one block, startup reports an insufficient-memory error. The sizing
+arithmetic has mocked-memory tests; GPU allocation still needs CUDA
+runtime validation.
 
 ## Known limits
 
-- Prefix-cache hits are correct only with the CUDA attention path; the
-  MPS/CPU prefill attention recomputes from the prompt and ignores cached
-  blocks. The server clears `hash_to_block_id` before each request.
+- Prefix-cache reuse is not a validated serving path on any device. The
+  MPS/CPU prefill attention ignores cached blocks. On CUDA, the flash-attn
+  prefill call supplies token-shaped K/V even when block tables are set;
+  its paged-cache inputs need validation on CUDA before correctness can be
+  claimed. The server clears `hash_to_block_id` before every request on
+  all devices, so it does not rely on prefix reuse.
 - Batched prefill samples one token for the whole batch
   (see [Model execution](model-execution.md#sampling)).
 
 ## Verification
 
-`test/parity.py` (greedy tokens vs HF transformers, one sequence at a time),
-`test/benchmark.py` (prefill and decode tok/s over batch sizes).
+`test/parity.py` compares greedy tokens with HF transformers one sequence
+at a time, including a 250-token prompt whose decode crosses a KV block
+and a 773-token prompt spanning four blocks. It does not validate batching
+or prefix reuse. `test/test_kv_cache.py` checks memory budgeting without GPU
+hardware. `test/benchmark.py` measures a single sequence by default; larger
+batches are explicitly labelled unvalidated.

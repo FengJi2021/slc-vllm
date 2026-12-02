@@ -10,7 +10,8 @@ Why serialize?
   * The built-in ``Sampler`` applies a single temperature to the whole batch.
   * The non-CUDA prefill attention ignores prefix-cached KV blocks, so a
     prefix-cache hit (e.g. two requests sharing a long system prompt) would
-    produce garbage.
+    produce garbage. CUDA prefix reuse is unvalidated too: its flash-attn
+    paged-prefill inputs need a separate CUDA correctness check.
 
   So the server runs exactly one sequence at a time on a dedicated thread,
   clears the prefix-cache hash table before each request, and replaces the
