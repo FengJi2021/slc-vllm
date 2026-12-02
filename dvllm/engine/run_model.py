@@ -230,11 +230,11 @@ class RunModel:
             hf_config.hidden_size // hf_config.num_attention_heads,
         )
 
-        # Reserve GB for logits compute
-        safety_buffer = 10 * 1024 * 1024 * 1024
-
         if device.type == "cuda":
             free, total = torch.cuda.mem_get_info()
+            # Keep modest headroom in addition to the measured warmup peak.
+            # A fixed 10 GiB reserve made every smaller GPU's budget negative.
+            safety_buffer = min(total // 20, 1024**3)
             used = total - free
             peak = torch.cuda.memory_stats()["allocated_bytes.all.peak"]
             current = torch.cuda.memory_stats()["allocated_bytes.all.current"]
@@ -247,16 +247,17 @@ class RunModel:
                 * hf_config.torch_dtype.itemsize
             )
 
-            config.num_kvcache_blocks = (
-                int(
-                    total * config.gpu_memory_utilization
-                    - used
-                    - safety_buffer
-                    - peak
-                    + current
+            # Only reserve additional transient memory above live allocations;
+            # an allocator-stat discrepancy must not increase the cache budget.
+            transient = max(0, peak - current)
+            available = int(total * config.gpu_memory_utilization - used - safety_buffer - transient)
+            config.num_kvcache_blocks = available // block_bytes
+            if config.num_kvcache_blocks < 1:
+                raise RuntimeError(
+                    "Insufficient CUDA memory for one KV-cache block: "
+                    f"budget={available} bytes, block={block_bytes} bytes. "
+                    "Use a smaller model or reduce other GPU memory use."
                 )
-                // block_bytes
-            )
         elif config.num_kvcache_blocks > 0:
             # 显式指定了 KV cache 块数（例如 server 的 --kv-blocks），直接使用
             logger.info(
