@@ -33,6 +33,7 @@ The model lives at `~/huggingface/Qwen3-0.6B` (`uv run python download_model.py`
 | Check | Command | When |
 | --- | --- | --- |
 | Fatal lint | `uv run flake8 --select=E9,F63,F7,F82 dvllm test tools` | every change |
+| Unit tests (cache writes, sizing, parity coverage) | `uv run python -m unittest discover -s test -p 'test_*.py'` | changes to the cache or model-input preparation |
 | Greedy parity vs HF | `uv run python test/parity.py --device mps` (and `--device cpu`) | every change to `engine/`, `layers/`, `models/` |
 | Server smoke | `uv run slc-server --model ~/huggingface/Qwen3-0.6B` then `uv run python test/server_smoke.py` | every change to `server/` or the engine's step path |
 | Throughput | `uv run python test/benchmark.py --device mps` | every change that claims a speedup |

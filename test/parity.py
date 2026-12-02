@@ -11,6 +11,7 @@ coverage rather than silently passing.
 import argparse
 from dataclasses import dataclass
 import os
+import random
 import sys
 
 os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
@@ -46,25 +47,32 @@ def build_cases(tokenizer):
         ))
         for p in PROMPTS
     ]
-    # Construct exact input-token lengths while preserving the model's chat
-    # wrapper and final question. HF and dvllm receive these identical IDs.
+    # The answer must depend on early-block content. Repeated filler plus a
+    # standalone counting question let corrupted prefill writes pass parity.
+    # Keep exact lengths and the chat wrapper; both engines receive these IDs.
     marker = "BACKGROUND_PLACEHOLDER"
     template = tokenizer.apply_chat_template(
         [{"role": "user", "content":
-          "Background context:\n" + marker +
-          "\nNow list the integers from 1 to 100, separated by commas."}],
+          "Inventory:\n" + marker +
+          "\nRepeat the first eight inventory items exactly, one per line."}],
         tokenize=False, add_generation_prompt=True, enable_thinking=False,
     )
     prefix, suffix = template.split(marker)
     prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
     suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
-    filler = tokenizer.encode("The sky is blue and the grass is green. ", add_special_tokens=False)
-    for name, length in (("decode crosses first KV block", 250),
-                         ("prefill spans four KV blocks", 773)):
+    rng = random.Random(0)
+    colors = ["red", "blue", "green", "amber", "violet", "silver", "black", "white", "golden", "pink"]
+    animals = ["fox", "owl", "whale", "tiger", "otter", "crow", "moose", "eel", "lynx", "heron"]
+    lines, inventory = [], []
+    while len(inventory) < MAX_MODEL_LEN:
+        lines.append(f"Item {len(lines) + 1}: {rng.choice(colors)} {rng.choice(animals)}.\n")
+        inventory = tokenizer.encode("".join(lines), add_special_tokens=False)
+    for name, length in (("decode crosses first KV block (inventory recall)", 250),
+                         ("prefill spans four KV blocks (inventory recall)", 773)):
         budget = length - len(prefix_ids) - len(suffix_ids)
-        if budget < 1 or not filler:
+        if budget < 1:
             raise ValueError("chat template is too large for the cache-boundary cases")
-        body = (filler * ((budget + len(filler) - 1) // len(filler)))[:budget]
+        body = inventory[:budget]
         # Two tokens past the boundary ensure a decode step reads the new
         # block, rather than merely writing the last slot of the old one.
         minimum = BLOCK_SIZE - length + 2 if length < BLOCK_SIZE else 1

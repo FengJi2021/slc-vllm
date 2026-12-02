@@ -58,8 +58,16 @@ runtime validation.
 ## Verification
 
 `test/parity.py` compares greedy tokens with HF transformers one sequence
-at a time, including a 250-token prompt whose decode crosses a KV block
-and a 773-token prompt spanning four blocks. It does not validate batching
-or prefix reuse. `test/test_kv_cache.py` checks memory budgeting without GPU
-hardware. `test/benchmark.py` measures a single sequence by default; larger
-batches are explicitly labelled unvalidated.
+at a time, including 250-token and 773-token inventory-recall prompts.
+Their answers depend on varied entries in the first block, so corrupting
+early cache contents cannot be hidden by an unrelated counting question.
+The shorter case requires decode across a block boundary; the longer one
+prefills four blocks. These cases do not validate batching or prefix reuse.
+
+Greedy tokens alone are not a complete cache-write check.
+`test/test_slot_mapping.py` verifies actual K/V storage in noncontiguous
+physical pages and the last two/first two slots around a decode boundary.
+It catches misplaced writes even when the greedy answer is unchanged.
+`test/test_kv_cache.py` checks memory budgeting without GPU hardware. CI
+runs these unit tests before model parity. `test/benchmark.py` measures a
+single sequence by default; larger batches are labelled unvalidated.

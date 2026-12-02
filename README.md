@@ -248,10 +248,13 @@ print(llm.generate([prompt], SParams(temperature=0.7, max_tokens=128))[0]["text"
 ### Correctness check
 
 Compares dvllm's greedy output with Hugging Face transformers on the same
-model, including multi-block prompts and decode across a KV-block boundary.
-Run it after any change to the engine, layers or model:
+model, including inventory recall from early KV blocks and decode across a
+block boundary. Run it after any change to the engine, layers or model.
+The unit tests also check physical cache writes, since correct greedy
+output alone does not establish that each K/V went to the right slot:
 
 ```shell
+uv run python -m unittest discover -s test -p 'test_*.py'
 uv run python test/parity.py --device mps     # or cpu / cuda
 ```
 

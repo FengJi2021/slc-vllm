@@ -37,9 +37,15 @@ else into its output.**
   short-prompt parity suite still passed because no case needed a second
   block. `test/parity.py` now includes a 250-token prompt whose decode must
   cross the boundary and a 773-token prompt spanning four blocks.
+- A follow-up review on the same day redirected prefill writes into the
+  first block. Repeated filler plus a counting question still passed:
+  the answer did not depend on the missing data. The cases now recall
+  varied inventory items from the first block. Direct cache-write tests
+  also check physical slots, because token parity can miss a decode-write
+  error even with content-dependent prompts.
 - Require generated tokens past the boundary; a reference that ends early
-  must not silently count as coverage. Check the gate with the truncated
-  history mutation as well as the unmodified model.
+  must not silently count as coverage. Check both truncated reads and
+  misplaced prefill/decode writes against the unmodified implementation.
 - Seen 1× (2026-12-02).
 
 ## Batching
