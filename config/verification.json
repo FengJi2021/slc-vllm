@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "description": "First local checkpoint acceptance; sequential, no downloads. Unsupported or missing coverage fails the overall gate.",
+  "jobs": [
+    {"name": "qwen3-06-cpu", "command": ["{python}", "test/parity.py", "--model", "~/huggingface/Qwen3-0.6B", "--device", "cpu", "--output", "{output_dir}/qwen3-06-cpu.json"], "timeout_seconds": 900, "minimum_memory_gib": 8},
+    {"name": "qwen3-06-mps", "command": ["{python}", "test/parity.py", "--model", "~/huggingface/Qwen3-0.6B", "--device", "mps", "--output", "{output_dir}/qwen3-06-mps.json"], "timeout_seconds": 900, "minimum_memory_gib": 8},
+    {"name": "qwen3-17-cpu", "command": ["{python}", "test/parity.py", "--model", "~/huggingface/Qwen3-1.7B", "--device", "cpu", "--output", "{output_dir}/qwen3-17-cpu.json"], "timeout_seconds": 1800, "minimum_memory_gib": 12},
+    {"name": "qwen3-17-mps", "command": ["{python}", "test/parity.py", "--model", "~/huggingface/Qwen3-1.7B", "--device", "mps", "--output", "{output_dir}/qwen3-17-mps.json"], "timeout_seconds": 1800, "minimum_memory_gib": 12},
+    {"name": "qwen25-05-cpu", "command": ["{python}", "test/parity.py", "--model", "~/huggingface/Qwen2.5-0.5B", "--device", "cpu", "--output", "{output_dir}/qwen25-05-cpu.json"], "timeout_seconds": 900, "minimum_memory_gib": 8},
+    {"name": "qwen25-05-mps", "command": ["{python}", "test/parity.py", "--model", "~/huggingface/Qwen2.5-0.5B", "--device", "mps", "--output", "{output_dir}/qwen25-05-mps.json"], "timeout_seconds": 900, "minimum_memory_gib": 8},
+    {"name": "llama-tiny", "state": "unsupported", "reason": "Supply a local HF Llama checkpoint or a reproducible tiny fixture after architecture dispatch lands; gated checkpoints need local access.", "command": ["{python}", "test/parity.py"], "timeout_seconds": 900},
+    {"name": "gemma-tiny", "state": "unsupported", "reason": "Supply a local HF Gemma checkpoint or a reproducible tiny fixture after architecture dispatch lands; gated checkpoints need local access.", "command": ["{python}", "test/parity.py"], "timeout_seconds": 900}
+  ]
+}

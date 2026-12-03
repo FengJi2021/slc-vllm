@@ -1,7 +1,6 @@
 """The parity gate must require evidence beyond a KV-block boundary."""
-from contextlib import redirect_stdout
+from contextlib import redirect_stdout, nullcontext
 import io
-from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -12,16 +11,17 @@ import parity
 
 class BoundaryCoverage(unittest.TestCase):
     def run_case(self, got, want, max_tokens=32, min_match=16):
-        model = SimpleNamespace(lm_head=SimpleNamespace(weight=SimpleNamespace(dtype=torch.float32)))
-        llm = SimpleNamespace(model_runner=SimpleNamespace(model=model))
         case = parity.Case("boundary", [1] * 250, min_generated=8)
         output = io.StringIO()
         with patch("sys.argv", ["parity.py", "--max-tokens", str(max_tokens),
                                 "--min-match", str(min_match)]), \
              patch.object(parity.AutoTokenizer, "from_pretrained"), \
              patch.object(parity, "build_cases", return_value=[case]), \
-             patch.object(parity, "dvllm_greedy", return_value=([got], llm)), \
-             patch.object(parity, "reference", return_value=[want]), \
+             patch.object(parity, "dvllm_greedy", return_value={"tokens": [got], "dtype": torch.float32, "observed": {}, "engine_config": {}}), \
+             patch.object(parity, "verification_lock", return_value=nullcontext()), \
+             patch.object(parity, "release_memory"), \
+             patch.object(parity, "metadata", return_value={}), \
+             patch.object(parity, "reference", return_value={"tokens": [want]}), \
              redirect_stdout(output), self.assertRaises(SystemExit) as result:
             parity.main()
         return result.exception.code, output.getvalue()
