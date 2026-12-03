@@ -185,13 +185,16 @@ class RunModel:
         if device == "cuda":
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
+        # Only CUDA sizes its KV cache from the warmup's peak memory, so only it
+        # needs a full batch. On a CPU that batch took minutes.
+        full_batch = device == "cuda"
         max_tokens = self.config.max_num_batched_tokens
         warmup_seq_len = min(
-            256 if device == "mps" else 512, self.config.max_model_len, max_tokens
+            512 if full_batch else 256, self.config.max_model_len, max_tokens
         )
-        num_seqs = min(max_tokens // warmup_seq_len, self.config.max_num_seqs)
-        if device == "mps":
-            num_seqs = min(num_seqs, 1)
+        num_seqs = 1
+        if full_batch:
+            num_seqs = min(max_tokens // warmup_seq_len, self.config.max_num_seqs)
 
         seqs = [Sequence(token_ids=[0] * warmup_seq_len) for _ in range(num_seqs)]
 

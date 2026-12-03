@@ -4,7 +4,7 @@ import pickle
 import queue
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import torch
 
@@ -280,6 +280,23 @@ class ModelInputs(unittest.TestCase):
 
 
 class Initialization(unittest.TestCase):
+    def test_only_cuda_warms_up_with_a_full_batch(self):
+        for device, expected in (("cpu", [256]), ("mps", [256]), ("cuda", [512] * 32)):
+            with self.subTest(device=device):
+                runner = RunModel.__new__(RunModel)
+                runner.device = torch.device(device)
+                runner.config = SimpleNamespace(
+                    max_num_batched_tokens=16384, max_model_len=1024, max_num_seqs=512
+                )
+                runner.run = MagicMock()
+                with (
+                    patch("torch.cuda.empty_cache"),
+                    patch("torch.cuda.reset_peak_memory_stats"),
+                ):
+                    runner.warmup_model()
+                lengths = [len(seq) for seq in runner.run.call_args.args[0]]
+                self.assertEqual(lengths, expected)
+
     def test_warmup_failure_restores_default_dtype_and_device(self):
         previous_dtype = torch.get_default_dtype()
         previous_device = torch.get_default_device()

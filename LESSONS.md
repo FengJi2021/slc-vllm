@@ -93,7 +93,9 @@ rounding.**
 - Warmup with the CUDA-sized batch ran out of memory on MPS (964ac08); MPS
   now warms up with one sequence of at most 256 tokens
   (`RunModel.warmup_model`).
-- Seen 1×.
+- The same batch took over 3 minutes on a CPU-only machine and timed out
+  PR #8's CI. A Mac with a GPU hid it. CPU now warms up like MPS.
+- Seen 2× (latest 2026-12-04).
 
 ## Performance
 
