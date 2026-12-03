@@ -72,6 +72,22 @@ else:
         raise RuntimeError("triton not available")
 
 
+def sdpa(q, k, v, scale, mask=None, is_causal=False):
+    """Scaled dot-product attention over [batch, heads, length, head_dim]."""
+    rows = q.shape[2]
+    if q.device.type == "mps" and rows <= 8 and k.shape[2] >= 1024:
+        # With torch 2.9, Metal attention for a few queries over a long history
+        # can produce garbage. More than 8 query rows avoids that kernel, so
+        # repeat the queries and drop the copies.
+        copies = 8 // rows + 1
+        q = q.repeat(1, 1, copies, 1)
+        mask = mask.repeat(copies, 1) if mask is not None else None
+    out = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, is_causal=is_causal, scale=scale
+    )
+    return out[:, :, :rows]
+
+
 class Attention(nn.Module):
     def __init__(self, num_heads, head_dim, scale, num_kv_heads):
         super().__init__()
@@ -159,14 +175,7 @@ class Attention(nn.Module):
                 key_positions = torch.arange(history_end, device=q.device).unsqueeze(0)
                 mask = key_positions <= query_positions
             out_chunks.append(
-                F.scaled_dot_product_attention(
-                    q_chunk,
-                    k_chunk,
-                    v_chunk,
-                    attn_mask=mask,
-                    is_causal=mask is None,
-                    scale=self.scale,
-                )
+                sdpa(q_chunk, k_chunk, v_chunk, self.scale, mask, mask is None)
             )
         return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=2)
 
@@ -185,14 +194,7 @@ class Attention(nn.Module):
                 factor = self.num_heads // self.num_kv_heads
                 k_i = k_i.repeat_interleave(factor, dim=1)
                 v_i = v_i.repeat_interleave(factor, dim=1)
-            out = F.scaled_dot_product_attention(
-                q[i].unsqueeze(0).unsqueeze(2),
-                k_i,
-                v_i,
-                attn_mask=None,
-                is_causal=False,
-                scale=self.scale,
-            )
+            out = sdpa(q[i].unsqueeze(0).unsqueeze(2), k_i, v_i, self.scale)
             outs.append(out.reshape(self.num_heads, self.head_dim))
         return torch.stack(outs, dim=0)
 
