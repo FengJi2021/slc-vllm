@@ -139,24 +139,41 @@ def quantize_model(model: nn.Module, bits=8, group_size=64) -> int:
     validate_quantization(bits, group_size)
     if type(model) is nn.Linear:
         raise ValueError("use PackedLinear.from_linear for a root nn.Linear")
-    parameters = list(model.named_parameters(remove_duplicate=False))
+    # Ancestor aliases (Qwen3 exposes model.layers again as layers) are not
+    # independent parameter owners. Count each leaf's registration slots once.
+    parameters = [
+        parameter
+        for module in model.modules()
+        for parameter in module.parameters(recurse=False)
+    ]
 
     def storage_key(parameter):
         return (parameter.device, parameter.untyped_storage().data_ptr())
 
-    aliases = Counter(storage_key(parameter) for _, parameter in parameters)
+    aliases = Counter(storage_key(parameter) for parameter in parameters)
     replacements = []
-    for name, module in model.named_modules():
+    modules = list(model.named_modules(remove_duplicate=False))
+    excluded = {
+        id(module) for name, module in modules if name.rsplit(".", 1)[-1] == "lm_head"
+    }
+    seen_sites = set()
+    for name, module in modules:
         if (
             type(module) is nn.Linear
-            and name.rsplit(".", 1)[-1] != "lm_head"
+            and id(module) not in excluded
             and aliases[storage_key(module.weight)] == 1
         ):
-            replacements.append((name, module))
+            parent_name, _, child_name = name.rpartition(".")
+            parent = model.get_submodule(parent_name) if parent_name else model
+            site = (id(parent), child_name)
+            if site not in seen_sites:
+                replacements.append((parent, child_name, module))
+                seen_sites.add(site)
     if not replacements:
         raise ValueError("model has no eligible unshared nn.Linear layers")
-    for name, module in replacements:
-        parent_name, _, child_name = name.rpartition(".")
-        parent = model.get_submodule(parent_name) if parent_name else model
-        setattr(parent, child_name, PackedLinear.from_linear(module, bits, group_size))
-    return len(replacements)
+    packed = {}
+    for parent, child_name, module in replacements:
+        if id(module) not in packed:
+            packed[id(module)] = PackedLinear.from_linear(module, bits, group_size)
+        setattr(parent, child_name, packed[id(module)])
+    return len(packed)

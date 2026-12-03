@@ -108,6 +108,40 @@ class QuantizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no eligible"):
             quantize_model(model)
 
+    def test_module_and_ancestor_aliases_preserved(self):
+        model = nn.Module()
+        model.nested = nn.Module()
+        model.nested.layers = nn.ModuleList([nn.Linear(5, 7)])
+        model.layers = model.nested.layers
+        model.other = model.layers[0]
+        self.assertEqual(quantize_model(model, 4, 3), 1)
+        self.assertIs(model.layers, model.nested.layers)
+        self.assertIs(model.layers[0], model.other)
+        self.assertIsInstance(model.other, PackedLinear)
+
+    def test_real_qwen3_module_aliases(self):
+        from transformers import Qwen3Config
+        from dvllm.models.qwen3_v2 import Qwen3ForCausalLM_V2
+
+        config = Qwen3Config(
+            vocab_size=32,
+            hidden_size=16,
+            intermediate_size=24,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=1,
+            head_dim=8,
+        )
+        model = Qwen3ForCausalLM_V2(config)
+        # The real loader initializes weights before packing.
+        for parameter in model.parameters():
+            nn.init.uniform_(parameter, -0.1, 0.1)
+        self.assertEqual(quantize_model(model, 8, 3), 5)
+        self.assertIs(model.layers, model.model.layers)
+        self.assertIs(model.layers[0].qkv_proj, model.model.layers[0].qkv_proj)
+        self.assertIsInstance(model.layers[0].qkv_proj, PackedLinear)
+        self.assertFalse(isinstance(model.lm_head, PackedLinear))
+
     @unittest.skipUnless(os.environ.get("SLC_TEST_MPS") == "1", "opt-in MPS check")
     def test_mps_packing_and_execution(self):
         if not torch.backends.mps.is_available():
