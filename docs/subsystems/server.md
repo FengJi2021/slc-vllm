@@ -35,9 +35,9 @@ requests arriving during generation are admitted between engine steps,
 subject to the resident limit and available KV pages. Each selected request
 has independent greedy/temperature/top-p/top-k/penalty settings.
 `--prefill-chunk-size` defaults to 0 (whole prompts); a positive value bounds
-prefill work between decode batches. `--enable-prefix-cache` is experimental
-and defaults off. These modes need checkpoint parity on the target device
-before production use.
+prefill work between decode batches. `--enable-prefix-cache` reuses
+computed 256-token blocks and defaults off. Greedy output can differ from a
+request served alone where bf16 leaves two tokens nearly tied.
 
 `--max-queued-requests` defaults to 128. A full queue returns HTTP 503 with
 `server_overloaded`. The CLI sizes the default CPU/MPS cache for the active

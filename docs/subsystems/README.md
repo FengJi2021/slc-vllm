@@ -8,7 +8,7 @@ source links to check the implementation.
 | --- | --- |
 | Request lifecycle: `LLMEngine`, `Scheduler`, `BlockManager` (paged KV cache, prefix hashing), `Sequence` | [Engine](engine.md) |
 | `RunModel`, the model (`Qwen3ForCausalLM_V2`), attention backends per device, sampler, weight loading, adding a model | [Model execution](model-execution.md) |
-| `slc-server`: the OpenAI-compatible API, the single-sequence worker, streaming, stop strings, reasoning and tool calls | [Server](server.md) |
+| `slc-server`: the OpenAI-compatible API, the engine worker that batches requests, streaming, stop strings, reasoning and tool calls | [Server](server.md) |
 
 ## Maintain a reference
 

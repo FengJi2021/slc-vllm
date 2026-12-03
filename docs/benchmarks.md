@@ -16,9 +16,8 @@ uv run python test/benchmark.py --device mps --batch-sizes 1 --trials 3 --max-to
 ```
 
 The default is one sequence, with prefix hashes cleared between trials.
-Explicit larger batch sizes are diagnostic only: batched prefill and
-sampling have known correctness limits. The benchmark labels those rows
-`UNVALIDATED`; do not use them as serving-throughput or speedup claims.
+`--batch-sizes 1,2,4` adds batches; their decode tok/s is the total across
+the batch.
 
 **dvllm, through the server** (TTFT and decode tok/s for one request, as a
 client sees it):
@@ -63,3 +62,15 @@ with `uv run python test/benchmark_latency.py --output result.json`; add
 `--engine-root <checkout>` to measure another commit. TTFT excludes
 tokenization and HTTP. Memory isn't comparable across engines: dvllm is
 sampled Metal driver allocation, mlx-lm is its allocator's peak.
+
+### Concurrent requests
+
+Qwen3-0.6B, bf16, Mac mini M4 16 GB (MPS), 2026-12-03, `feat/batched-serving`.
+128-token prompts, 64 greedy tokens each, mean of three trials after one
+warmup. Total tok/s counts all requests and includes prefill.
+
+| Requests at once | Total tok/s | Time to finish all (s) |
+| --- | --- | --- |
+| 1 | 28.9 | 2.21 |
+| 2 | 41.8 | 3.06 |
+| 4 | 56.5 | 4.53 |

@@ -48,13 +48,13 @@ than one block, startup reports an insufficient-memory error. The sizing
 arithmetic has mocked-memory tests; GPU allocation still needs CUDA
 runtime validation.
 
-## Experimental serving paths
+## Opt-in serving paths
 
-The server defaults to one active request, unchunked prefill, and no prefix
-reuse. Batching, chunking and prefix reuse are explicit opt-ins while their
-checkpoint/device acceptance matrix is being completed. CUDA runtime
-validation is required separately; CPU/MPS evidence does not establish
-flash-attn or tensor-parallel correctness.
+Batching (`max_num_seqs`), chunked prefill (`prefill_chunk_size`) and prefix
+reuse (`enable_prefix_cache`) are off in the server by default. With
+Qwen3-0.6B on CPU and MPS, batches of 2 and 4, 31- and 257-token chunks, and
+prefix reuse match Hugging Face. Flash-attn and tensor parallel have no
+runtime check yet.
 
 ## Verification
 
@@ -71,7 +71,7 @@ physical pages and the last two/first two slots around a decode boundary.
 It catches misplaced writes even when the greedy answer is unchanged.
 `test/test_kv_cache.py` checks memory budgeting without GPU hardware. CI
 runs these unit tests before model parity. `test/benchmark.py` measures a
-single sequence by default; larger batches are labelled unvalidated.
+single sequence by default; `--batch-sizes` measures larger batches.
 
 `test/test_batching.py` checks mixed lengths, per-row sampling and penalties,
 partial prefills at noncontiguous page boundaries, continuous admission,

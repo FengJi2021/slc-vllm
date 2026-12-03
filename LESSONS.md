@@ -52,11 +52,10 @@ else into its output.**
 
 **A path that runs one sequence correctly isn't correct for a batch until a
 batch is tested.**
-- Multi-sequence prefill samples only the last position of the flattened
-  batch; the built-in `Sampler` applies one temperature to the whole batch;
-  the non-CUDA prefill attention ignores prefix-cached blocks
-  (`dvllm/server/worker.py` docstring). The server serializes requests to
-  stay correct.
+- Multi-sequence prefill used to sample only the last position of the
+  flattened batch, the built-in `Sampler` applied one temperature to the whole
+  batch, and the non-CUDA prefill attention ignored prefix-cached blocks. The
+  server served one request at a time until those were fixed.
 - Test batch sizes 1 and >1, with different prompt lengths and sampling
   settings per sequence, and a shared prefix.
 - Seen 1×.
@@ -68,6 +67,15 @@ batch is tested.**
   pages in postprocess, keep partial pages private, and leave a final query
   for logits even when an entire prompt matches. The deterministic batching
   tests check simultaneous prefixes and publication after a partial prefill.
+- Seen 1× (2026-12-03).
+
+**Compare logits in float32 before calling a bf16 token mismatch a bug, or
+rounding.**
+- Chunked and batched MPS runs picked different tokens than the serial run on
+  one prompt. Following the same tokens in every mode, the float32 logits
+  agreed with Hugging Face to 1e-4 and the choices were identical. In bf16 the
+  serial run also changed tokens, only where the top two candidates were about
+  0.1 apart.
 - Seen 1× (2026-12-03).
 
 ## Memory

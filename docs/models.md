@@ -22,9 +22,9 @@ reference rather than claiming HF checkpoint certification.
 
 The new dense families run eagerly. Gemma3 windowed attention uses the same
 causal SDPA implementation on CPU, MPS and CUDA (explicit score computation
-when a softcap is configured); CUDA execution is untested locally. The model
-registry does not enable server batching. Batched serving still requires the
-separate scheduler, sampler and prefix-cache correctness work.
+when a softcap is configured); CUDA execution is untested locally. Batched
+serving is verified with a Qwen3 checkpoint only; the other families have not
+been run in a batch.
 
 ## Local tests
 

@@ -19,12 +19,11 @@ item when it's done; its record is the PR and the benchmark row.
 
 ## Throughput
 
-4. **Correct batched serving.** Batched prefill samples every sequence;
-   per-sequence sampling params in the engine sampler; MPS/CPU attention
-   reads prefix-cached blocks. Then let the server batch concurrent requests
-   and keep the prefix cache across requests.
-5. **Continuous batching with mixed prefill/decode steps** and chunked
-   prefill, so a long prompt doesn't stall running decodes.
+4. **Run one batched decode instead of a loop.** MPS/CPU attention handles
+   each sequence separately, so four requests give about twice the tok/s of
+   one, not four times.
+5. **Turn batching on by default** in the server, once CUDA and a second model
+   family pass batched parity.
 
 ## Model coverage
 
