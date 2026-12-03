@@ -121,8 +121,15 @@ class LLMEngine:
         # Enqueue prompts as Sequence objects into the scheduler.
         # If we don't add the requests, the scheduler will be empty and
         # generate() will return immediately with empty outputs.
-        for prompt, sp in zip(prompts, sparams):
-            self.add_request(prompt, sp)
+        queued = len(self.scheduler.waiting)
+        try:
+            for prompt, sp in zip(prompts, sparams):
+                self.add_request(prompt, sp)
+        except Exception:
+            # A rejected prompt must not leave its neighbours for the next call.
+            for seq in list(self.scheduler.waiting)[queued:]:
+                self.scheduler.abort(seq)
+            raise
 
         # 改这里：outputs 用字典存储
         outputs: dict[int, list[int]] = {}

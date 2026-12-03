@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import torch
 
+from dvllm.engine.llm_engine import LLMEngine
 from dvllm.engine.run_model import RunModel
 from dvllm.engine.scheduler import Scheduler
 from dvllm.engine.seq import Sequence
@@ -154,6 +155,16 @@ class Scheduling(unittest.TestCase):
         self.assertEqual(b.num_cached_tokens, 0)
 
 
+class Generate(unittest.TestCase):
+    def test_rejected_prompt_leaves_nothing_queued(self):
+        engine = LLMEngine.__new__(LLMEngine)
+        engine.scheduler = Scheduler(config())
+        prompts, sp = [[1, 2], list(range(2000))], SParams(max_tokens=4)
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            engine.generate(prompts, sp, use_tqdm=False)
+        self.assertTrue(engine.scheduler.is_finished())
+
+
 class Sampling(unittest.TestCase):
     def test_greedy_and_penalties_are_per_sequence(self):
         a = Sequence([0], SParams(temperature=0))
@@ -244,6 +255,17 @@ class ModelInputs(unittest.TestCase):
         )
         self.assertEqual(ctx.cu_seqlens_k.tolist(), [0, 260])
         self.assertEqual(ctx.cu_seqlens_q.tolist(), [0, 7])
+
+    def test_only_suffix_prefill_passes_block_tables(self):
+        fresh = Sequence([1, 2, 3])
+        fresh.block_table = [5]
+        self.runner.prepare_prefill([fresh])
+        self.assertIsNone(get_context().block_tables)
+        suffix = Sequence(list(range(300)))
+        suffix.num_cached_tokens = 256
+        suffix.block_table = [2, 6]
+        self.runner.prepare_prefill([fresh, suffix])
+        self.assertEqual(get_context().block_tables.tolist(), [[5, -1], [2, 6]])
 
     def test_partial_chunk_does_not_sample(self):
         a = Sequence([1, 2, 3, 4], SParams(temperature=0))

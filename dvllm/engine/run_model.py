@@ -338,7 +338,9 @@ class RunModel:
                 slot_mapping.append(
                     block_id * self.block_size + position % self.block_size
                 )
-        if all(seq.block_table for seq in seqs):
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:
+            # Only a suffix reads cached pages. Fresh prefills keep the plain
+            # flash-attn path, which older versions need (no paged prefill).
             block_tables = self.prepare_block_tables(seqs)
 
         cu_seqlens_q_host = tuple(cu_seqlens_q)
