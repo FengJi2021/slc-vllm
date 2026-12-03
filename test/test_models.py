@@ -270,6 +270,25 @@ class ModelParity(unittest.TestCase):
         )
         self.assert_logits(actual, expected)
 
+    def test_window_attention_scale_ignores_earlier_calls(self):
+        # On MPS, SDPA reuses the first scale it saw for a given set of shapes.
+        # Two models in one process (Gemma's scale, then Llama's) exposed it.
+        torch.manual_seed(5)
+        q = torch.randn(9, 4, 8, device=self.device) * 3
+        k = torch.randn(9, 2, 8, device=self.device) * 3
+        v = torch.randn(9, 2, 8, device=self.device)
+        keys, values = k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
+        position = torch.arange(9, device=self.device)
+        delta = position[:, None] - position[None, :]
+        blocked = ~((delta >= 0) & (delta < 4))
+        set_context(True)
+        for scale in (0.25, 0.5, 8**-0.5):
+            with self.subTest(scale=scale, device=self.device):
+                actual = WindowAttention(4, 8, scale, 2, window=4)(q, k, v)
+                scores = torch.einsum("qhd,khd->hqk", q, keys) * scale
+                probs = scores.masked_fill(blocked, -torch.inf).softmax(-1)
+                self.assert_logits(actual, torch.einsum("hqk,khd->qhd", probs, values))
+
     def test_legacy_logits_remain_single_sequence_compatible(self):
         for name, config in tiny_configs():
             model = create_model(config)

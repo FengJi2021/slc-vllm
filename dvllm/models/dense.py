@@ -104,8 +104,15 @@ class WindowAttention(Attention):
                 probs = scores.softmax(-1, dtype=torch.float32).to(q.dtype)
                 out = probs @ values
             else:
+                # Scale the queries instead of passing scale=. On MPS, SDPA reuses
+                # the first scale it saw for these shapes (torch 2.9.1), so a
+                # second model in the process would silently get the wrong one.
+                # SDPA's default, head_dim**-0.5, depends only on the shapes.
                 out = F.scaled_dot_product_attention(
-                    queries, keys, values, attn_mask=mask, scale=self.scale
+                    queries * (self.scale * self.head_dim**0.5),
+                    keys,
+                    values,
+                    attn_mask=mask,
                 )
             pieces.append(out)
         return torch.cat(pieces, dim=2).squeeze(0).transpose(0, 1)
