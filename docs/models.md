@@ -6,10 +6,10 @@ with their tokenizer files, and `tensor_parallel_size=1`.
 
 | Family | `model_type` | Implementation coverage | Checkpoint certification in this change |
 | --- | --- | --- | --- |
-| Qwen3 dense | `qwen3` | Existing Q/K norm and fused QKV path; config-sized heads and RMS epsilon | Tiny HF CPU parity; 1.7B/4B config shape compatibility only until full checkpoint results are recorded |
-| Qwen2 / Qwen2.5 dense | `qwen2` | Biased Q/K/V, unbiased output projection, tied/untied heads | Tiny HF CPU parity; full checkpoint validation pending |
-| Llama, including Llama 3.2 text | `llama` | Standard, linear and Llama3 scaled RoPE; tied/untied heads | Locally generated tiny HF weights only; no gated real-weight certification |
-| Gemma3 text, including 1B | `gemma3_text` | Offset RMSNorm, embedding scaling, extra residual norms, global/local RoPE, sliding windows, final logit softcap | Locally generated tiny HF weights only; no gated real-weight certification |
+| Qwen3 dense | `qwen3` | Existing Q/K norm and fused QKV path, with config-sized heads and RMS epsilon | Published 0.6B and 1.7B checkpoints passed CPU and MPS greedy parity against HF CPU. The 4B config passed a parameter shape check. |
+| Qwen2 / Qwen2.5 dense | `qwen2` | Biased Q/K/V, unbiased output projection, tied/untied heads | Published Qwen2.5-0.5B-Instruct passed same-device CPU and MPS greedy parity. The MPS comparison against HF CPU has one failing case. |
+| Llama, including Llama 3.2 text | `llama` | Standard, linear and Llama3 scaled RoPE, with tied/untied heads | Locally generated tiny HF weights passed float32 logit parity on CPU and MPS. Published weights remain unverified. |
+| Gemma3 text, including 1B | `gemma3_text` | Offset RMSNorm, embedding scaling, extra residual norms, global/local RoPE, sliding windows, final logit softcap | Locally generated tiny HF weights passed float32 logit parity on CPU and MPS. Published weights remain unverified. |
 
 Qwen3.5/hybrid, Qwen3-Next, MoE, multimodal `gemma3`, quantized checkpoint
 formats and unknown architectures fail explicitly. Qwen3's existing path only
@@ -53,9 +53,29 @@ coverage; certification of a specific downloaded checkpoint additionally needs
 its tokenizer/chat template and full greedy parity.
 
 ```shell
-uv run python test/parity.py --model ~/huggingface/Qwen2.5-0.5B-Instruct --device mps
+uv run python test/parity.py --model ~/huggingface/Qwen2.5-0.5B-Instruct --device cpu
 uv run slc-server --model ~/huggingface/Qwen2.5-0.5B-Instruct
 ```
+
+## Published-checkpoint parity
+
+The five-case greedy check uses each checkpoint's chat template, a 32-token
+limit, the default 16-token matching threshold and two paged-cache cases.
+The saved runs used an Apple M4 with 16 GiB, PyTorch 2.9.1 and Transformers
+4.57.1. Counts below are consecutive matching tokens / reference tokens, in
+prompt order.
+
+| Checkpoint | dvllm / HF device | Dtype | Matches | Result |
+| --- | --- | --- | --- | --- |
+| Qwen3-0.6B | CPU / CPU and MPS / CPU | bf16 | 10/10, 32/32, 27/32, 32/32, 32/32 | Pass on both |
+| Qwen3-1.7B | CPU / CPU and MPS / CPU | bf16 | 8/8, 32/32, 29/29, 32/32, 32/32 | Pass on both |
+| Qwen2.5-0.5B-Instruct | CPU / CPU and MPS / MPS | bf16 | 8/8, 32/32, 32/32, 32/32, 32/32 | Pass on both |
+| Qwen2.5-0.5B-Instruct | MPS / CPU | bf16 | 8/8, 32/32, 5/32, 32/32, 32/32 | Fails the KV-cache explanation prompt |
+| Qwen2.5-0.5B-Instruct | MPS / CPU | float32 | 8/8, 32/32, 32/32, 32/32, 32/32 | Pass with a diagnostic dtype override |
+
+These runs used a local harness with configurable reference device and dtype.
+The checked-in harness uses an HF CPU reference and reproduced the Qwen2.5
+bf16 cross-device failure.
 
 ## Memory and model size
 
@@ -65,7 +85,7 @@ fit. Rough bf16 weight storage is two bytes per parameter: around 1 GiB for
 activations and temporary buffers. Float32 doubles weight storage. Full HF
 parity may keep both the engine and reference resident and needs more memory
 than serving one model. Gemma3's large vocabulary also makes output projection
-and embeddings substantial even at 1B. There is no certified memory fit for
-1.7B/4B or gated Gemma/Llama checkpoints in this change until local measurements
-are recorded. Strict tensor-at-a-time loading avoids retaining a second full
-CPU checkpoint dictionary, but does not reduce parameter or KV storage.
+and embeddings substantial even at 1B. The 1.7B parity runs fit on the test
+machine. Peak device memory was unmeasured, and 4B and published Gemma/Llama
+weights were untested. Strict tensor-at-a-time loading avoids retaining a
+second full CPU checkpoint dictionary. Parameter and KV storage still apply.
