@@ -68,8 +68,11 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
-        self.model_runner.exit()
-        del self.model_runner
+        runner = getattr(self, "model_runner", None)
+        if runner is None:
+            return
+        self.model_runner = None
+        runner.call("exit")
         for p in self.ps:
             p.join()
 

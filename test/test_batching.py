@@ -182,6 +182,23 @@ class Sampling(unittest.TestCase):
         torch.testing.assert_close(recorded[0], torch.tensor([1.0, 0.0]))
         torch.testing.assert_close(recorded[1], torch.tensor([1.0]))
 
+    def test_temperature_scaling_preserves_row_settings(self):
+        seqs = [Sequence([0], SParams(temperature=t)) for t in (0.5, 2.0)]
+        recorded = []
+
+        def choose(probs, count):
+            recorded.append(probs.clone())
+            return torch.tensor([0])
+
+        with patch("torch.multinomial", side_effect=choose):
+            Sampler()(torch.tensor([[2.0, 1.0], [2.0, 1.0]]), seqs=seqs)
+        torch.testing.assert_close(
+            recorded[0], torch.softmax(torch.tensor([4.0, 2.0]), -1)
+        )
+        torch.testing.assert_close(
+            recorded[1], torch.softmax(torch.tensor([1.0, 0.5]), -1)
+        )
+
     def test_bad_cardinality_raises(self):
         with self.assertRaises(ValueError):
             Sampler()(torch.ones(2, 3), seqs=[Sequence([1])])
@@ -238,6 +255,38 @@ class ModelInputs(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "nonfinite"):
             self.runner.run([Sequence([1])], True)
         self.assertIsNone(get_context().slot_mapping)
+
+
+class Initialization(unittest.TestCase):
+    def test_warmup_failure_restores_default_dtype_and_device(self):
+        previous_dtype = torch.get_default_dtype()
+        previous_device = torch.get_default_device()
+        cfg = config(
+            tensor_parallel_size=1,
+            enforce_eager=True,
+            device_type="cpu",
+            hf_config=SimpleNamespace(torch_dtype=torch.float32),
+            model="unused",
+        )
+        try:
+            torch.set_default_dtype(torch.float64)
+            with (
+                patch(
+                    "dvllm.engine.run_model.create_model",
+                    return_value=torch.nn.Linear(2, 2),
+                ),
+                patch("dvllm.engine.run_model.load_model"),
+                patch.object(
+                    RunModel, "warmup_model", side_effect=RuntimeError("warmup failed")
+                ),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "warmup failed"):
+                    RunModel(cfg, 0, [])
+            self.assertEqual(torch.get_default_dtype(), torch.float64)
+            self.assertEqual(torch.get_default_device(), previous_device)
+        finally:
+            torch.set_default_dtype(previous_dtype)
+            torch.set_default_device(previous_device)
 
 
 class ImmediateLoop:

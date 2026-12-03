@@ -52,68 +52,64 @@ class RunModel:
         # ------------------------
         default_dtype = torch.get_default_dtype()
         default_device = torch.get_default_device()
-        torch.set_default_dtype(hf_config.torch_dtype)
-        if self.device.type == "cuda":
-            torch.set_default_device("cuda")
-        elif self.device.type == "mps":
-            torch.set_default_device("mps")
-        else:
-            torch.set_default_device("cpu")
-
-        # ------------------------
-        # 4. 构建模型并加载权重
-        # ------------------------
         try:
+            torch.set_default_dtype(hf_config.torch_dtype)
+            if self.device.type == "cuda":
+                torch.set_default_device("cuda")
+            elif self.device.type == "mps":
+                torch.set_default_device("mps")
+            else:
+                torch.set_default_device("cpu")
+
+            # ------------------------
+            # 4. 构建模型并加载权重
+            # ------------------------
             self.model = create_model(hf_config).to(self.device)
             if not getattr(self.model, "supports_cuda_graphs", True):
                 self.enforce_eager = True
             load_model(self.model, config.model, device=self.device)
-        except Exception:
-            # Architecture/shape failures must not contaminate the next startup.
+
+            # 如果用户通过环境变量要求某些层开启 debug 打点（用于逐层对比）
+            # 格式: DV_DEBUG_LAYERS="25,26,27" 或者 "25-27"
+            try:
+                import os
+
+                dbg = os.environ.get("DV_DEBUG_LAYERS", None)
+                if dbg:
+                    ids = []
+                    for part in dbg.split(","):
+                        part = part.strip()
+                        if "-" in part:
+                            a, b = part.split("-", 1)
+                            ids.extend(list(range(int(a), int(b) + 1)))
+                        else:
+                            ids.append(int(part))
+                    # 将对应层的 debug 打开
+                    for i in ids:
+                        if 0 <= i < len(self.model.layers):
+                            try:
+                                self.model.layers[i].debug = True
+                                logging.info(f"Enabled DEBUG on layer {i}")
+                            except Exception:
+                                logger.exception(f"Failed to enable debug on layer {i}")
+            except Exception:
+                logger.exception("Error while parsing DV_DEBUG_LAYERS")
+
+            # ------------------------
+            # 5. 采样器 & KV cache & cudagraph
+            # ------------------------
+            self.sampler = Sampler()
+            self.warmup_model()
+
+            self.allocate_kv_cache()
+
+            if not self.enforce_eager and self.device.type == "cuda":
+                self.capture_cudagraph()
+
+        finally:
+            # Failed warmup/cache allocation must restore caller defaults too.
             torch.set_default_device(default_device)
             torch.set_default_dtype(default_dtype)
-            raise
-
-        # 如果用户通过环境变量要求某些层开启 debug 打点（用于逐层对比）
-        # 格式: DV_DEBUG_LAYERS="25,26,27" 或者 "25-27"
-        try:
-            import os
-
-            dbg = os.environ.get("DV_DEBUG_LAYERS", None)
-            if dbg:
-                ids = []
-                for part in dbg.split(","):
-                    part = part.strip()
-                    if "-" in part:
-                        a, b = part.split("-", 1)
-                        ids.extend(list(range(int(a), int(b) + 1)))
-                    else:
-                        ids.append(int(part))
-                # 将对应层的 debug 打开
-                for i in ids:
-                    if 0 <= i < len(self.model.layers):
-                        try:
-                            self.model.layers[i].debug = True
-                            logging.info(f"Enabled DEBUG on layer {i}")
-                        except Exception:
-                            logger.exception(f"Failed to enable debug on layer {i}")
-        except Exception:
-            logger.exception("Error while parsing DV_DEBUG_LAYERS")
-
-        # ------------------------
-        # 5. 采样器 & KV cache & cudagraph
-        # ------------------------
-        self.sampler = Sampler()
-        self.warmup_model()
-
-        self.allocate_kv_cache()
-
-        if not self.enforce_eager and self.device.type == "cuda":
-            self.capture_cudagraph()
-
-        # 恢复默认 dtype / device 在初始化完成后 “清理现场”，恢复 PyTorch 默认状态，防止副作用。
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
 
         # ------------------------
         # 6. 多卡共享内存逻辑，仅在 CUDA 下启用
@@ -143,11 +139,10 @@ class RunModel:
                     self.shm.unlink()
                 except Exception:
                     pass
-        if not self.enforce_eager:
-            del self.graphs
-            del self.graph_pool
+        self.__dict__.pop("graphs", None)
+        self.__dict__.pop("graph_pool", None)
 
-        if torch.cuda.is_available():
+        if self.device.type == "cuda":
             torch.cuda.synchronize()
 
         try:
@@ -186,34 +181,17 @@ class RunModel:
         return method(*args)
 
     def warmup_model(self):
-        # 1. 自动选择设备
-        if torch.backends.mps.is_available():
-            device = "mps"
-        elif torch.cuda.is_available():
-            device = "cuda"
-        else:
-            device = "cpu"
-
-        # 2. 清理 CUDA 内存（MPS/CPU 跳过）
+        device = self.device.type
         if device == "cuda":
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
-
-        # 3. 准备 warmup 序列
-        max_num_batched_tokens = self.config.max_num_batched_tokens
-        max_model_len = self.config.max_model_len
-
-        # 对于 MPS，使用较小的 warmup batch 以避免内存溢出
+        max_tokens = self.config.max_num_batched_tokens
+        warmup_seq_len = min(
+            256 if device == "mps" else 512, self.config.max_model_len, max_tokens
+        )
+        num_seqs = min(max_tokens // warmup_seq_len, self.config.max_num_seqs)
         if device == "mps":
-            num_seqs = min(1, self.config.max_num_seqs)  # 只用 1 个序列做 warmup
-            warmup_seq_len = min(256, max_model_len)  # 限制序列长度
-        else:
-            # FIX OOM on cuda
-            safe_warmup_len = min(512, max_model_len)
-            num_seqs = min(
-                max_num_batched_tokens // safe_warmup_len, self.config.max_num_seqs
-            )
-            warmup_seq_len = safe_warmup_len
+            num_seqs = min(num_seqs, 1)
 
         seqs = [Sequence(token_ids=[0] * warmup_seq_len) for _ in range(num_seqs)]
 
@@ -363,6 +341,9 @@ class RunModel:
         if all(seq.block_table for seq in seqs):
             block_tables = self.prepare_block_tables(seqs)
 
+        cu_seqlens_q_host = tuple(cu_seqlens_q)
+        cu_seqlens_k_host = tuple(cu_seqlens_k)
+        slot_mapping_host = tuple(slot_mapping)
         input_ids = torch.tensor(
             input_ids, dtype=torch.int64, pin_memory=pin_memory
         ).to(self.device, non_blocking=non_blocking)
@@ -387,6 +368,9 @@ class RunModel:
             slot_mapping,
             None,
             block_tables,
+            cu_seqlens_q_host=cu_seqlens_q_host,
+            cu_seqlens_k_host=cu_seqlens_k_host,
+            slot_mapping_host=slot_mapping_host,
         )
         return input_ids, positions
 
@@ -409,6 +393,8 @@ class RunModel:
 
         block_tables = self.prepare_block_tables(seqs)
 
+        context_lens_host = tuple(context_lens)
+        slot_mapping_host = tuple(slot_mapping)
         input_ids = torch.tensor(
             input_ids, dtype=torch.int64, pin_memory=pin_memory
         ).to(self.device, non_blocking=non_blocking)
@@ -427,6 +413,8 @@ class RunModel:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            context_lens_host=context_lens_host,
+            slot_mapping_host=slot_mapping_host,
         )
         return input_ids, positions
 
