@@ -21,6 +21,8 @@ def main():
     parser.add_argument("--baseline-ref", default="964d8b0")
     parser.add_argument("--tokens", type=int, default=256)
     parser.add_argument("--layers", type=int, default=28)
+    parser.add_argument("--kv-blocks", type=int, default=16)
+    parser.add_argument("--dtype", default="bfloat16")
     parser.add_argument("--repeats", type=int, default=5)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
@@ -33,15 +35,21 @@ def main():
     exec(compile(source, "baseline_attention.py", "exec"), baseline.__dict__)
     device = torch.device(args.device)
     torch.manual_seed(23)
-    new, old = Attention(4, 32, 32**-0.5, 2), baseline.Attention(4, 32, 32**-0.5, 2)
-    new.k_cache = torch.randn(4, 256, 2, 32, device=device)
+    # Match Qwen3-0.6B and the benchmark's cache. A toy cache once hid a write
+    # whose cost grew with total cache size.
+    new = Attention(16, 128, 128**-0.5, 8)
+    old = baseline.Attention(16, 128, 128**-0.5, 8)
+    dtype = getattr(torch, args.dtype)
+    new.k_cache = torch.randn(
+        args.kv_blocks, 256, 8, 128, device=device, dtype=dtype
+    )
     new.v_cache = torch.randn_like(new.k_cache)
     old.k_cache, old.v_cache = new.k_cache, new.v_cache
-    k = torch.randn(args.tokens, 2, 32, device=device)
+    k = torch.randn(args.tokens, 8, 128, device=device, dtype=dtype)
     v = torch.randn_like(k)
     slots_host = tuple(range(args.tokens))
     slots = torch.tensor(slots_host, device=device, dtype=torch.int32)
-    q = torch.randn(2, 4, 32, device=device)
+    q = torch.randn(2, 16, 128, device=device, dtype=dtype)
     lengths_host = (513, 255)
     lengths = torch.tensor(lengths_host, device=device, dtype=torch.int32)
     tables = torch.tensor([[2, 0, 3], [1, -1, -1]], device=device, dtype=torch.int32)
@@ -70,8 +78,8 @@ def main():
             for i, slot in enumerate(slots.cpu().tolist()):
                 if slot == -1:
                     continue
-                old.k_cache.view(-1, 64)[slot] = k[i].reshape(-1).to(device)
-                old.v_cache.view(-1, 64)[slot] = v[i].reshape(-1).to(device)
+                old.k_cache.view(-1, 1024)[slot] = k[i].reshape(-1).to(device)
+                old.v_cache.view(-1, 1024)[slot] = v[i].reshape(-1).to(device)
 
     def new_writes():
         ctx = Context(slot_mapping=slots, slot_mapping_host=slots_host)

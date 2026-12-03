@@ -69,6 +69,16 @@ batch is tested.**
   (`RunModel.warmup_model`).
 - Seen 1×.
 
+## Performance
+
+**Profile a hot path at its real tensor sizes, then confirm end to end.**
+- PR #5 first replaced the per-token KV write with `index_copy_`. A toy-sized
+  microbenchmark showed 3.5x faster writes, but Qwen3-0.6B decoded 2-5x
+  slower: on MPS `index_copy_` rewrites the whole cache layer on each call.
+- `test/profile_attention.py` now uses the real cache shape and dtype;
+  `test/benchmark_latency.py` measures the full engine.
+- Seen 1× (2026-12-03).
+
 ## Code paths nobody runs
 
 **A path CI never runs is assumed broken.**

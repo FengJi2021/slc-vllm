@@ -29,7 +29,7 @@ over shared memory (`write_shm` / `loop`).
 `cu_seqlens_k_host`, `context_lens_host` and `slot_mapping_host`. Input
 preparation should supply these before converting its lists to device tensors.
 Fallback attention otherwise copies each needed metadata tensor once per
-context, then shares the host values and cache-write indices across layers.
+context, then shares the host values and cache-write runs across layers.
 Metadata and its tensors are immutable within a step; create a new context
 when lengths or mappings change. CUDA flash/Triton paths keep using device
 metadata, including graph capture.
@@ -50,7 +50,7 @@ single request with that config does not reach the default threshold.
 | Device | Prefill | Decode | KV write |
 | --- | --- | --- | --- |
 | CUDA + flash-attn | `flash_attn_varlen_func` | `flash_attn_with_kvcache` | Triton `store_kvcache` |
-| MPS / CPU | `F.scaled_dot_product_attention`, chunked for long prompts | SDPA over the gathered cache | Vectorized `index_copy_` |
+| MPS / CPU | `F.scaled_dot_product_attention`, chunked for long prompts | SDPA over the gathered cache | Slice copy per contiguous slot run |
 
 These backends live in [layers/attention.py](../../dvllm/layers/attention.py).
 Without flash-attn, CUDA also uses the SDPA fallback; its KV write uses
@@ -58,8 +58,9 @@ Triton when available. The model's `_sdpa`, `_debug_sdpa` and
 `_chunked_attention` helpers are outside the active forward path. A change
 to one device path is checked against the others.
 
-Fallback writes flatten the cache's page/offset dimensions and copy all valid
-source rows at once. `slot_mapping == -1` means padding and never writes a
+Fallback writes flatten the cache's page/offset dimensions and copy one slice
+per contiguous run of slots. Don't replace this with `index_copy_`: on MPS it
+rewrites the whole cache layer, which made decode 2-5x slower on Qwen3-0.6B. `slot_mapping == -1` means padding and never writes a
 physical slot; nonnegative slots must be unique within the step. The cache
 layout is contiguous `[num_blocks, block_size, num_kv_heads, head_dim]`.
 

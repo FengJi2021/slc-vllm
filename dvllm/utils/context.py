@@ -18,7 +18,7 @@ class Context:
     cu_seqlens_k_host: tuple[int, ...] | None = None
     context_lens_host: tuple[int, ...] | None = None
     slot_mapping_host: tuple[int, ...] | None = None
-    _write_indices: tuple | None = field(default=None, init=False, repr=False)
+    _write_runs: tuple | None = field(default=None, init=False, repr=False)
 
     def host_values(self, name):
         host_name = name + "_host"
@@ -31,27 +31,35 @@ class Context:
             setattr(self, host_name, values)
         return values
 
-    def cache_write_indices(self):
-        """Return physical slots and optional source rows, shared by all layers.
+    def cache_write_runs(self):
+        """Return (source_start, source_end, first_slot) copies, shared by all layers.
 
-        Nonnegative slots must be unique within a step. -1 denotes padding.
-        The metadata and tensors are immutable for the lifetime of a Context.
+        Each run is contiguous in both the projected rows and the physical
+        cache, so it is one slice copy. -1 denotes padding and is skipped.
+        Nonnegative slots must be unique within a step; the metadata is
+        immutable for the lifetime of a Context.
         """
-        if self._write_indices is None:
+        if self._write_runs is None:
             slots = self.host_values("slot_mapping")
             if slots is None:
                 raise ValueError("KV cache writes require slot_mapping")
-            device = self.slot_mapping.device
-            rows = [i for i, slot in enumerate(slots) if slot >= 0]
-            source = None
-            if len(rows) != len(slots):
-                source = torch.tensor(rows, device=device, dtype=torch.long)
-                slots = [slots[i] for i in rows]
-            self._write_indices = (
-                torch.tensor(slots, device=device, dtype=torch.long),
-                source,
-            )
-        return self._write_indices
+            valid = [slot for slot in slots if slot != -1]
+            if any(slot < 0 for slot in valid) or len(set(valid)) != len(valid):
+                raise ValueError(
+                    "slot_mapping must hold unique physical slots, or -1 for padding"
+                )
+            runs = []
+            for row, slot in enumerate(slots):
+                if slot == -1:
+                    continue
+                if runs:
+                    start, end, first = runs[-1]
+                    if end == row and first + (end - start) == slot:
+                        runs[-1] = (start, row + 1, first)
+                        continue
+                runs.append((row, row + 1, slot))
+            self._write_runs = tuple(runs)
+        return self._write_runs
 
 
 _CONTEXT = Context()

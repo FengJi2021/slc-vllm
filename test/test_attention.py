@@ -172,9 +172,9 @@ class AttentionReference(unittest.TestCase):
             ),
         ):
             self.attn(q, k, v)
-            first = get_context().cache_write_indices()
+            first = get_context().cache_write_runs()
             self.attn(q, k, v)
-            self.assertIs(first, get_context().cache_write_indices())
+            self.assertIs(first, get_context().cache_write_runs())
         set_context(
             False,
             context_lens=torch.tensor([3], device=self.device),
@@ -201,6 +201,53 @@ class AttentionReference(unittest.TestCase):
             self.assertIs(first, ctx.host_values("context_lens"))
         set_context(False, context_lens=torch.tensor([7], device=self.device))
         self.assertEqual(get_context().host_values("context_lens"), (7,))
+
+    def test_invalid_or_duplicate_slots_fail_before_writing(self):
+        self.attn.k_cache.zero_()
+        self.attn.v_cache.zero_()
+        for slots in ([1, 1, 2], [1, -2, 2]):
+            with self.subTest(slots=slots):
+                ctx = Context(slot_mapping=torch.tensor(slots, device=self.device))
+                with self.assertRaisesRegex(ValueError, "slot_mapping"):
+                    self.attn._store_kvcache(self.rand(3), self.rand(3), ctx)
+                self.assertEqual(self.attn.k_cache.count_nonzero().item(), 0)
+                self.assertEqual(self.attn.v_cache.count_nonzero().item(), 0)
+
+    def test_mapping_row_count_matches_both_projections(self):
+        self.attn.k_cache.zero_()
+        self.attn.v_cache.zero_()
+        for key_rows, value_rows in ((2, 3), (3, 2), (4, 4)):
+            with self.subTest(key_rows=key_rows, value_rows=value_rows):
+                ctx = Context(slot_mapping=torch.tensor([1, 2, 3], device=self.device))
+                with self.assertRaisesRegex(ValueError, "slot_mapping"):
+                    self.attn._store_kvcache(
+                        self.rand(key_rows), self.rand(value_rows), ctx
+                    )
+                self.assertEqual(self.attn.k_cache.count_nonzero().item(), 0)
+                self.assertEqual(self.attn.v_cache.count_nonzero().item(), 0)
+
+    def test_write_runs_split_at_page_jumps_and_padding(self):
+        ctx = Context(slot_mapping=torch.tensor([6, 7, 20, 21, -1, 22, 3]))
+        self.assertEqual(
+            ctx.cache_write_runs(), ((0, 2, 6), (2, 4, 20), (5, 6, 22), (6, 7, 3))
+        )
+
+    def test_vector_writes_preserve_cache_precision_and_empty_mapping(self):
+        for dtype in (torch.float32, torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                self.attn.k_cache = self.attn.k_cache.to(dtype).zero_()
+                self.attn.v_cache = self.attn.v_cache.to(dtype).zero_()
+                k, v = self.rand(2).to(dtype), self.rand(2).to(dtype)
+                ctx = Context(slot_mapping=torch.tensor([17, 3], device=self.device))
+                self.attn._store_kvcache(k, v, ctx)
+                slots = torch.tensor([17, 3], device=self.device)
+                torch.testing.assert_close(self.attn.k_cache.flatten(0, 1)[slots], k)
+                torch.testing.assert_close(self.attn.v_cache.flatten(0, 1)[slots], v)
+                empty = Context(
+                    slot_mapping=torch.empty(0, device=self.device, dtype=torch.int32)
+                )
+                self.attn._store_kvcache(k[:0], v[:0], empty)
+                torch.testing.assert_close(self.attn.k_cache.flatten(0, 1)[slots], k)
 
 
 class FlashPrefillInterface(unittest.TestCase):

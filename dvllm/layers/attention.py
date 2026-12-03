@@ -168,7 +168,7 @@ class Attention(nn.Module):
                     scale=self.scale,
                 )
             )
-        return torch.cat(out_chunks, dim=2)
+        return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=2)
 
     def _fallback_decode_attention(self, q, k_cache, v_cache, context):
         # Input preparation supplies host lengths, or legacy callers copy once
@@ -197,13 +197,16 @@ class Attention(nn.Module):
         return torch.stack(outs, dim=0)
 
     def _store_kvcache(self, k, v, context):
-        slots, source = context.cache_write_indices()
-        if source is not None:
-            k, v = k.index_select(0, source), v.index_select(0, source)
-        # index_copy handles noncontiguous source projections, partial pages,
-        # and empty/all-padding mappings without per-token Python launches.
-        self.k_cache.flatten(0, 1).index_copy_(0, slots, k)
-        self.v_cache.flatten(0, 1).index_copy_(0, slots, v)
+        runs = context.cache_write_runs()
+        rows = len(context.host_values("slot_mapping"))
+        if k.shape[0] != rows or v.shape[0] != rows:
+            raise ValueError("slot_mapping needs one entry per key and value row")
+        # Copy slices rather than index_copy_: on MPS index_copy_ rewrites the
+        # whole cache layer, so even a one-token decode write costs O(cache).
+        k_flat, v_flat = self.k_cache.flatten(0, 1), self.v_cache.flatten(0, 1)
+        for start, end, slot in runs:
+            k_flat[slot : slot + end - start].copy_(k[start:end])
+            v_flat[slot : slot + end - start].copy_(v[start:end])
 
     def forward(
         self,
