@@ -74,8 +74,9 @@ prompt order.
 | Qwen2.5-0.5B-Instruct | MPS / CPU | float32 | 8/8, 32/32, 32/32, 32/32, 32/32 | Pass with a diagnostic dtype override |
 
 These runs used a local harness with configurable reference device and dtype.
-The checked-in harness uses an HF CPU reference and reproduced the Qwen2.5
-bf16 cross-device failure.
+The checked-in harness always uses an HF CPU reference, so it reports the
+Qwen2.5 bf16 failure on MPS. HF itself writes different text on CPU and MPS for
+that prompt; dvllm matches HF 32/32 when both run on the same device.
 
 ## Memory and model size
 

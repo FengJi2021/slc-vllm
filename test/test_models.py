@@ -292,6 +292,8 @@ class ModelParity(unittest.TestCase):
     def test_legacy_logits_remain_single_sequence_compatible(self):
         for name, config in tiny_configs():
             model = create_model(config)
+            # Qwen3's embedding is uninitialized until a checkpoint is loaded.
+            torch.nn.init.normal_(model.lm_head.weight)
             hidden = torch.randn(1, 5, config.hidden_size)
             set_context(True)
             logits = model.compute_logits(hidden)
