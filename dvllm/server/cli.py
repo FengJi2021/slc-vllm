@@ -34,6 +34,19 @@ def parse_args(argv=None):
     )
     p.add_argument("--device", default="auto", choices=["auto", "cuda", "mps", "cpu"])
     p.add_argument(
+        "--weight-bits",
+        type=int,
+        default=0,
+        choices=[0, 4, 8],
+        help="Experimental CPU/MPS weight storage (0 disables; reconstructs weights per forward)",
+    )
+    p.add_argument(
+        "--weight-group-size",
+        type=int,
+        default=64,
+        help="Positive input-column group size for packed weights",
+    )
+    p.add_argument(
         "--max-model-len",
         type=int,
         default=None,
@@ -89,6 +102,10 @@ def parse_args(argv=None):
         or args.prefill_chunk_size < 0
     ):
         p.error("request limits must be positive and chunk size nonnegative")
+    if args.weight_group_size <= 0:
+        p.error("--weight-group-size must be positive")
+    if args.weight_bits and args.device == "cuda":
+        p.error("experimental packed weights support CPU/MPS only")
     return args
 
 
@@ -135,6 +152,8 @@ def main(argv=None):
         max_num_seqs=args.max_active_requests,
         prefill_chunk_size=args.prefill_chunk_size,
         enable_prefix_cache=args.enable_prefix_cache,
+        weight_bits=args.weight_bits,
+        weight_group_size=args.weight_group_size,
     )
     if args.max_model_len:
         kwargs["max_model_len"] = args.max_model_len

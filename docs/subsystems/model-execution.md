@@ -9,7 +9,8 @@ Source: [`dvllm/engine/run_model.py`](../../dvllm/engine/run_model.py),
 
 `RunModel.__init__` picks the device, sets the default dtype to the HF
 config's `torch_dtype` (bf16 for Qwen3), builds the model, loads weights
-(`utils/loader.py`), warms up (`warmup_model`, smaller on MPS), allocates
+(`utils/loader.py`), optionally packs eligible dense linear weights when
+`Config.weight_bits` is 4 or 8, warms up (`warmup_model`, smaller on MPS), allocates
 the KV cache, and on CUDA without `enforce_eager` captures CUDA graphs.
 
 `run(seqs, is_prefill)`:
@@ -33,6 +34,11 @@ context, then shares the host values and cache-write runs across layers.
 Metadata and its tensors are immutable within a step; create a new context
 when lengths or mappings change. CUDA flash/Triton paths keep using device
 metadata, including graph capture.
+
+Packed weights are an explicit experimental CPU/MPS mode. They preserve the
+ordinary loader and its floating-point loading peak, exclude heads/shared
+weights, and reconstruct a dense matrix on each linear forward. See
+[quantization](../quantization.md) for storage, limits and verification.
 
 ## Model
 

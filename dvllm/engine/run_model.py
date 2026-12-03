@@ -9,6 +9,7 @@ from dvllm.utils.model_registry import create_model
 from dvllm.utils.context import set_context, get_context, reset_context
 from dvllm.utils.loader import load_model
 from dvllm.layers.sampler import Sampler
+from dvllm.layers.quantization import quantize_model
 from dvllm.engine.seq import Sequence
 import logging
 
@@ -37,6 +38,9 @@ class RunModel:
                 self.device = torch.device("cpu")
         else:
             self.device = torch.device(config.device_type)
+
+        if config.weight_bits and self.device.type not in ("cpu", "mps"):
+            raise ValueError("experimental packed weights support CPU/MPS only")
 
         # ------------------------
         # 2. NCCL 多卡，仅在 CUDA 下启用
@@ -68,6 +72,16 @@ class RunModel:
             if not getattr(self.model, "supports_cuda_graphs", True):
                 self.enforce_eager = True
             load_model(self.model, config.model, device=self.device)
+            if config.weight_bits:
+                count = quantize_model(
+                    self.model, config.weight_bits, config.weight_group_size
+                )
+                logger.warning(
+                    "Experimental int%d weight storage: packed %d layers; dense weights "
+                    "are reconstructed per forward, and loading peak is unchanged",
+                    config.weight_bits,
+                    count,
+                )
 
             # 如果用户通过环境变量要求某些层开启 debug 打点（用于逐层对比）
             # 格式: DV_DEBUG_LAYERS="25,26,27" 或者 "25-27"

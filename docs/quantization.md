@@ -1,0 +1,76 @@
+# Experimental packed weights
+
+`weight_bits=4` or `weight_bits=8` enables portable weight-only storage for
+plain dense `torch.nn.Linear` layers on a single CPU or MPS device. The default
+is `weight_bits=0`, which preserves ordinary floating-point execution.
+This mode is experimental: quantization changes the weights and can change
+answers. It is not a speedup or a claim that larger checkpoints now fit.
+
+```python
+from dvllm import LLM
+
+llm = LLM("/path/to/local/model", device_type="mps", enforce_eager=True,
+          weight_bits=4, weight_group_size=64)
+```
+
+```shell
+uv run slc-server --model ~/huggingface/Qwen3-0.6B --device mps \
+  --weight-bits 4 --weight-group-size 64
+```
+
+Bits must be 0, 4, or 8. Group size must be a positive integer; partial groups
+and odd matrix dimensions are padded internally and trimmed when reconstructed.
+Enabled CUDA and tensor-parallel configurations fail explicitly. A model with
+no eligible layers fails rather than silently accepting the option.
+
+## Storage and execution
+
+[`PackedLinear`](../dvllm/layers/quantization.py) uses symmetric quantization
+per output row and input-column group. The scale is the group's absolute maximum
+divided by 7 (int4) or 127 (int8). Codes are rounded to the nearest integer;
+all-zero groups use scale 1. Int8 codes occupy one signed byte each. Int4 codes
+are offset by 8 and packed with the earlier value in the low nibble; an odd final
+value is followed by a zero-code padding nibble. Scales are float32 initially.
+Biases keep their loaded dtype and values.
+
+Integer codes, scales and optional bias are registered buffers. Moving a module
+moves these buffers; changing its floating dtype preserves integer codes and
+converts floating buffers. `state_dict` includes quantization metadata and can
+be restored into a `PackedLinear` with matching dimensions, bits, groups and
+bias configuration. This is not a standalone Hugging Face checkpoint format;
+the normal loader still requires an ordinary local floating-point checkpoint.
+
+The engine loads the complete floating-point model first, then replaces eligible
+layers before warmup and KV-cache allocation. This reduces resident stored
+weights **after loading**. The loading peak is not reduced, and conversion needs
+additional temporary memory. During every linear forward, the layer reconstructs
+one complete dense matrix in the activation dtype and calls ordinary `F.linear`.
+The matrix is not cached. Reconstruction creates temporary floating-point and
+integer tensors, increases work and can make generation slower. No latency or
+throughput improvement is claimed.
+
+Embeddings, `lm_head`, custom linear subclasses, and any linear weight sharing
+storage with another registered parameter are excluded. This preserves tied
+embedding/head semantics and avoids dropping tensor-parallel reductions. For a
+tiny standalone layer, use `PackedLinear.from_linear` directly; `quantize_model`
+replaces eligible child modules in a loaded model and returns their count.
+
+## Verification
+
+```shell
+uv run python -m unittest test.test_quantization -v
+# Run under the local exclusive GPU verification slot:
+SLC_TEST_MPS=1 uv run python -m unittest test.test_quantization -v
+```
+
+Tests independently unpack bytes, check reconstruction error against half a
+quantization step, compare outputs against an independently reconstructed dense
+matrix, and cover odd dimensions, zero groups, biases, aliases, serialization,
+dtype changes and opt-in tiny float32/bfloat16 MPS execution.
+
+Ordinary greedy parity continues to compare the unquantized engine with the
+original HF weights; its threshold must not be weakened for this feature.
+Quantized checkpoint acceptance must compare against HF with the **same
+independently quantized and dequantized weights**, and separately report drift
+from the original model. A short generation or tiny layer check alone does not
+establish checkpoint accuracy or general architecture support.
