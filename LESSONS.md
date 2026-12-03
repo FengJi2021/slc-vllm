@@ -61,6 +61,15 @@ batch is tested.**
   settings per sequence, and a shared prefix.
 - Seen 1×.
 
+**Publish reusable prefix pages only after their KV is computed.**
+- Allocating a full block used to publish its hash before prefill ran. A
+  second arrival in the same batch could then read unwritten KV; chunking
+  made the uncomputed interval span multiple steps. Publish full computed
+  pages in postprocess, keep partial pages private, and leave a final query
+  for logits even when an entire prompt matches. The deterministic batching
+  tests check simultaneous prefixes and publication after a partial prefill.
+- Seen 1× (2026-12-03).
+
 ## Memory
 
 **Size warmup and the KV cache for the device that runs it.**

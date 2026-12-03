@@ -111,10 +111,17 @@ microbenchmarks do not establish end-to-end throughput, TTFT or memory gains.
 
 ## Sampling
 
-[layers/sampler.py](../../dvllm/layers/sampler.py): temperature +
-Gumbel-max, one temperature for the whole batch, and greedy isn't allowed
-(`SParams` asserts `temperature > 1e-10`). The server replaces it with
-`RequestSampler` (greedy, top-p, top-k, penalties) for one sequence.
+[layers/sampler.py](../../dvllm/layers/sampler.py) consumes `[N, vocab]`
+next-token logits and the corresponding sequences. Each sequence supplies
+its own greedy (`temperature=0`), temperature, top-p, top-k, presence and
+frequency settings. Penalties count completion history independently.
+Prefill selects the last query hidden row for **each** sequence before the
+vocabulary projection; incomplete chunks are not sampled. Decode projects
+one hidden row per sequence. `run` returns one token or `None` per scheduled
+sequence and always resets context, including on failure. Invalid cardinality
+or nonfinite logits fail explicitly rather than generating a fallback token.
+The server uses the same sampler; `RequestSampler` is a compatibility
+adapter for older single-request verification tools.
 
 ## Debugging numerics
 

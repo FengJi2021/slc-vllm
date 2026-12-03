@@ -259,7 +259,9 @@ class RunModel:
             # Only reserve additional transient memory above live allocations;
             # an allocator-stat discrepancy must not increase the cache budget.
             transient = max(0, peak - current)
-            available = int(total * config.gpu_memory_utilization - used - safety_buffer - transient)
+            available = int(
+                total * config.gpu_memory_utilization - used - safety_buffer - transient
+            )
             config.num_kvcache_blocks = available // block_bytes
             if config.num_kvcache_blocks < 1:
                 raise RuntimeError(
@@ -340,8 +342,9 @@ class RunModel:
         block_tables = None
 
         for seq in seqs:
-            seqlen = len(seq)
-            input_ids.extend(seq[seq.num_cached_tokens :])
+            count = seq.num_scheduled_tokens or (len(seq) - seq.num_cached_tokens)
+            seqlen = seq.num_cached_tokens + count
+            input_ids.extend(seq[seq.num_cached_tokens : seqlen])
             positions.extend(list(range(seq.num_cached_tokens, seqlen)))
             seqlen_q = seqlen - seq.num_cached_tokens
             seqlen_k = seqlen
@@ -352,14 +355,12 @@ class RunModel:
 
             if not seq.block_table:  # warmup
                 continue
-            for i in range(seq.num_cached_blocks, seq.num_blocks):
-                start = seq.block_table[i] * self.block_size
-                if i != seq.num_blocks - 1:
-                    end = start + self.block_size
-                else:
-                    end = start + seq.last_block_num_tokens
-                slot_mapping.extend(list(range(start, end)))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
+            for position in range(seq.num_cached_tokens, seqlen):
+                block_id = seq.block_table[position // self.block_size]
+                slot_mapping.append(
+                    block_id * self.block_size + position % self.block_size
+                )
+        if all(seq.block_table for seq in seqs):
             block_tables = self.prepare_block_tables(seqs)
 
         input_ids = torch.tensor(
@@ -458,9 +459,11 @@ class RunModel:
             or input_ids.size(0) > 512
             or device_type != "cuda"
         ):
-            return self.model.compute_logits(
-                self.model(input_ids, positions, dump_path=dump_path)
-            )
+            hidden = self.model(input_ids, positions, dump_path=dump_path)
+            if is_prefill:
+                indices = (get_context().cu_seqlens_q[1:] - 1).long()
+                return self.model.compute_logits(hidden, indices=indices)
+            return self.model.compute_logits(hidden, all_tokens=True)
 
         # 只有 CUDA 才走 cudagraph
         bs = input_ids.size(0)
@@ -483,115 +486,45 @@ class RunModel:
         graph.replay()
 
         # 返回 logits
-        return self.model.compute_logits(graph_vars["outputs"][:bs])
+        return self.model.compute_logits(graph_vars["outputs"][:bs], all_tokens=True)
 
-    def run(
-        self, seqs: list[Sequence], is_prefill: bool, dump_path: str = None
-    ) -> list[int]:
-
-        if not hasattr(self, "device"):
-            if torch.backends.mps.is_available():
-                logger.info("Using MPS device")
-                self.device = torch.device("mps")
-            elif torch.cuda.is_available():
-                logger.info(f"Using CUDA device")
-                self.device = torch.device("cuda")
-            else:
-                logger.info("Using CPU device")
-                self.device = torch.device("cpu")
-
-        # 2. 批量生成 input_ids / positions
-        # 注意：prepare_prefill / prepare_decode 可能期望 token_ids
-        result = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        if result is None:
-            raise RuntimeError(
-                "prepare_prefill / prepare_decode returned None, check input seqs"
+    @torch.inference_mode()
+    def run(self, seqs: list[Sequence], is_prefill: bool, dump_path=None):
+        if not seqs:
+            return []
+        try:
+            inputs, positions = (
+                self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
             )
-
-        input_ids, positions = result
-
-        # 3. 放到目标 device
-        input_ids = input_ids.to(self.device)
-        positions = positions.to(self.device)
-
-        # 3. 生成采样用的 temperatures
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-
-        # 4. 运行模型
-        logits = self.run_model(input_ids, positions, is_prefill, dump_path=dump_path)
-
-        # DEBUG: 检查 logits 是否为 None 或包含 NaN
-        if logits is None:
-            logger.error("ERROR: logits is None! Model inference failed.")
-            token_ids = [0] * len(seqs)  # fallback
+            logits = self.run_model(inputs, positions, is_prefill, dump_path=dump_path)
+            if logits is None or logits.ndim != 2 or logits.shape[0] != len(seqs):
+                raise RuntimeError(
+                    "model must return one next-token logit row per sequence"
+                )
+            if not torch.isfinite(logits).all():
+                raise RuntimeError("model produced nonfinite logits")
+            if self.rank != 0:
+                return None
+            ready = [
+                i
+                for i, seq in enumerate(seqs)
+                if not is_prefill
+                or seq.num_cached_tokens
+                + (seq.num_scheduled_tokens or len(seq) - seq.num_cached_tokens)
+                == len(seq)
+            ]
+            result = [None] * len(seqs)
+            if ready:
+                tokens = self.sampler(
+                    logits[ready], seqs=[seqs[i] for i in ready]
+                ).tolist()
+                if len(tokens) != len(ready):
+                    raise RuntimeError("sampler omitted a sequence")
+                for i, token in zip(ready, tokens):
+                    result[i] = token
+            return result
+        finally:
             reset_context()
-            return token_ids
-
-        logger.debug(
-            f"logits shape: {logits.shape}, dtype: {logits.dtype}, device: {logits.device}"
-        )
-        logger.debug(
-            f"logits stats: min={logits.min()}, max={logits.max()}, mean={logits.mean()}"
-        )
-
-        if torch.isnan(logits).any():
-            logger.error("ERROR: logits contain NaN! Model computation failed.")
-            token_ids = [0] * len(seqs)  # fallback
-            reset_context()
-            return token_ids
-
-        if torch.isinf(logits).any():
-            logger.error("ERROR: logits contain Inf! Model computation failed.")
-            token_ids = [0] * len(seqs)  # fallback
-            reset_context()
-            return token_ids
-
-        # 5. 使用采样器生成 token_ids
-        # sampler 返回 [B, L] 张量（每个序列的每个位置一个 token）
-        # 我们只取最后一个位置的 token 作为这一步的新生成 token
-        token_ids = None
-        if self.rank == 0:
-            # 如果用户请求了详细 debug（通过 DV_DEBUG_LAYERS 环境变量），打印 logits 的 topk / argmax 信息
-            try:
-                import os
-
-                if os.environ.get("DV_DEBUG_LAYERS", None):
-                    last_logits = logits[:, -1, :]
-                    topk_vals, topk_idx = last_logits.topk(8, dim=-1)
-                    # 打印第一条序列的 topk
-                    logger.info(
-                        f"[LOGITS-DEBUG] last step topk values (first seq): {topk_vals[0].tolist()}"
-                    )
-                    logger.info(
-                        f"[LOGITS-DEBUG] last step topk idx   (first seq): {topk_idx[0].tolist()}"
-                    )
-                    logger.info(
-                        f"[LOGITS-DEBUG] argmax (first seq): {last_logits[0].argmax().item()}, max={last_logits[0].max().item()}"
-                    )
-            except Exception:
-                logger.exception("Failed to print logits debug info")
-
-            sampled_tensor = self.sampler(logits, temperatures)
-            logger.debug(
-                f"Sampler output shape: {sampled_tensor.shape}, dtype: {sampled_tensor.dtype}"
-            )
-
-            # sampled_tensor is [B, L]. With the flattened (B=1) layout:
-            #   - prefill: L collapsed to 1 -> one token for the (single) seq
-            #   - decode : L == num_seqs, one token per sequence along L
-            # Flatten to a 1-D list of tokens, one per scheduled sequence.
-            flat = sampled_tensor.reshape(-1)
-            n = len(seqs)
-            if flat.numel() >= n:
-                token_ids = flat[-n:].tolist()
-            else:
-                token_ids = flat.tolist()
-            logger.debug(f"Final token_ids: {token_ids}")
-
-        # 6. 清理上下文
-        reset_context()
-
-        return token_ids
 
     @torch.inference_mode()
     def capture_cudagraph(self):
