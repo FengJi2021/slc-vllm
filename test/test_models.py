@@ -167,6 +167,52 @@ class ModelParity(unittest.TestCase):
                 self.assert_logits(logits[start:end], expected)
             selected = model.compute_logits(hidden, indices=cu[1:].long() - 1)
             self.assert_logits(selected, logits[[18, 25]])
+            # Rebuild from a cached prefix, then compare suffix-only prefill.
+            # Empty future cache slots expose reads beyond the causal history.
+            for module in model.modules():
+                if isinstance(module, Attention):
+                    module.k_cache.fill_(float("nan"))
+                    module.v_cache.fill_(float("nan"))
+            prefix_cu = torch.tensor([0, 4, 8], device=self.device, dtype=torch.int32)
+            set_context(
+                True,
+                cu_seqlens_q=prefix_cu,
+                cu_seqlens_k=prefix_cu,
+                max_seqlen_q=4,
+                max_seqlen_k=4,
+                block_tables=tables,
+                slot_mapping=torch.tensor(
+                    slots_for(0, range(4)) + slots_for(1, range(4)),
+                    device=self.device,
+                    dtype=torch.int32,
+                ),
+            )
+            model(
+                torch.cat([t[:4] for t in tokens]),
+                torch.arange(4, device=self.device).repeat(2),
+            )
+            suffix_cu = torch.tensor([0, 15, 18], device=self.device, dtype=torch.int32)
+            set_context(
+                True,
+                cu_seqlens_q=suffix_cu,
+                cu_seqlens_k=cu,
+                max_seqlen_q=15,
+                max_seqlen_k=19,
+                block_tables=tables,
+                slot_mapping=torch.tensor(
+                    slots_for(0, range(4, 19)) + slots_for(1, range(4, 7)),
+                    device=self.device,
+                    dtype=torch.int32,
+                ),
+            )
+            suffix_hidden = model(
+                torch.cat([t[4:] for t in tokens]),
+                torch.cat(
+                    [torch.arange(4, len(t), device=self.device) for t in tokens]
+                ),
+            )
+            suffix_logits = model.compute_logits(suffix_hidden, all_tokens=True)
+            self.assert_logits(suffix_logits, torch.cat([logits[4:19], logits[23:26]]))
             # Four iterations include a decode write at a new physical block.
             for step in range(4):
                 new_tokens = [

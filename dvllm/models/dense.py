@@ -1,7 +1,6 @@
 """Readable dense decoder families with HF parameter names and paged attention."""
 
 import copy
-import math
 
 import torch
 from torch import nn
@@ -115,45 +114,25 @@ class WindowAttention(Attention):
         context = get_context()
         cached = bool(self.k_cache.numel())
         if cached:
-            slots = context.slot_mapping.long()
-            valid = slots >= 0
-            self.k_cache.view(-1, self.num_kv_heads, self.head_dim).index_copy_(
-                0, slots[valid], k[valid]
-            )
-            self.v_cache.view(-1, self.num_kv_heads, self.head_dim).index_copy_(
-                0, slots[valid], v[valid]
-            )
+            self._store_kvcache(k, v, context)
         if context.is_prefill:
-            cu = (
-                context.cu_seqlens_q.tolist()
-                if context.cu_seqlens_q is not None
-                else [0, q.shape[0]]
-            )
+            cu = context.host_values("cu_seqlens_q") or (0, q.shape[0])
+            cu_k = context.host_values("cu_seqlens_k")
         else:
-            cu = list(range(q.shape[0] + 1))
+            cu = range(q.shape[0] + 1)
+            lengths = context.host_values("context_lens")
         outputs = []
         for i, (start, end) in enumerate(zip(cu, cu[1:])):
             if start == end:
                 continue
             if context.is_prefill:
-                length = (
-                    int(context.cu_seqlens_k[i + 1] - context.cu_seqlens_k[i])
-                    if context.cu_seqlens_k is not None
-                    else end - start
-                )
+                length = cu_k[i + 1] - cu_k[i] if cu_k is not None else end - start
             else:
-                length = int(context.context_lens[i])
+                length = lengths[i]
             if cached and context.block_tables is not None:
-                block_size = self.k_cache.shape[1]
-                blocks = context.block_tables[
-                    i, : math.ceil(length / block_size)
-                ].long()
-                keys = self.k_cache[blocks].reshape(
-                    -1, self.num_kv_heads, self.head_dim
-                )[:length]
-                values = self.v_cache[blocks].reshape(
-                    -1, self.num_kv_heads, self.head_dim
-                )[:length]
+                keys, values = self._gather_cache(
+                    self.k_cache, self.v_cache, context.block_tables[i], length
+                )
             else:
                 if length != end - start:
                     raise ValueError(
