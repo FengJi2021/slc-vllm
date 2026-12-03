@@ -36,9 +36,31 @@ metadata, including graph capture.
 
 ## Model
 
-The active model is `Qwen3ForCausalLM_V2` in
-[qwen3_v2.py](../../dvllm/models/qwen3_v2.py). Its forward path is `Qwen3ForCausalLM_V2` → `Qwen3Model` →
-`TransfomerBlock.forward` → `self.attn` (`layers.attention.Attention`).
+`utils/model_registry.py:create_model` dispatches on the exact HF `model_type`.
+`qwen3` keeps `Qwen3ForCausalLM_V2` in
+[qwen3_v2.py](../../dvllm/models/qwen3_v2.py), whose forward path is
+`Qwen3ForCausalLM_V2` → `Qwen3Model` → `TransfomerBlock.forward` →
+`self.attn` (`layers.attention.Attention`). `qwen2` (including Qwen2.5),
+`llama` and `gemma3_text` use `DenseForCausalLM` in
+[dense.py](../../dvllm/models/dense.py), with HF parameter names and the same
+paged cache contract. Unsupported architecture types and quantized configs
+fail explicitly. Dense model loading currently requires tensor parallel size 1.
+See [model coverage and validation](../models.md) for precise limits.
+
+`compute_logits(hidden_states, indices=...)` selects flattened hidden rows
+before projection and returns `[N, vocab_size]`. `all_tokens=True` returns one
+logit row per flattened token. Omitting both options preserves the legacy
+single-sequence runner behavior: only the last prefill row, and all decode
+rows in its existing layout. Batched serving must select each sequence's last
+query row explicitly.
+
+Gemma3 local/global layers use separate RoPE frequencies, offset RMSNorm,
+embedding scaling and extra residual norms. Its `WindowAttention` subclass
+uses causal SDPA with local masks on every device; score softcapping uses an
+explicit bounded query-chunk matrix. These layers do not use Flash Attention
+or CUDA graphs. All global KV positions remain in the paged cache.
+
+For the existing Qwen3 implementation,
 On MPS, the block requests chunking when the flattened prefill length
 exceeds `chunked_threshold` (4096 by default); `Attention` implements it in
 `_fallback_chunked_prefill_sequence`, masking each query chunk against the
@@ -137,12 +159,16 @@ When output is nonsense or NaN:
 1. Add `dvllm/models/<name>.py` with a `...ForCausalLM` exposing
    `forward(input_ids, positions)` and `compute_logits`, built from
    `dvllm/layers/` so it uses the paged KV cache through the context.
-2. Map its weights in `utils/loader.py` (`load_model` merges HF's separate
-   `q_proj`/`k_proj`/`v_proj` into `qkv_proj` by name; a model with other
-   names or fused layers needs its own mapping).
-3. Select it in `RunModel.__init__`. Today `Qwen3ForCausalLM_V2` is
-   hard-coded there; the first new model adds a dispatch on
-   `hf_config.model_type`.
+2. Use HF parameter names or add a mapping in `utils/loader.py`. Loading
+   validates every name and shape from safetensors headers before copying,
+   then streams one tensor at a time into its destination. Qwen3's separate
+   Q/K/V tensors copy directly into disjoint slices of its fused parameter;
+   no checkpoint-sized tensor dictionary or merged copy is retained. Missing,
+   unexpected, duplicate and mismatched tensors fail; tied aliases may be
+   omitted but must agree if both are saved. Indexed shards are supported.
+3. Register the exact `hf_config.model_type` in `utils/model_registry.py`.
+   Add offline tiny HF prefill and paged decode parity cases in
+   `test/test_models.py`, crossing physical cache blocks and any sliding window.
 4. Make `test/parity.py` pass against HF transformers with the model's chat
    template, on CPU and MPS, and record its numbers in
    [benchmarks.md](../benchmarks.md).
