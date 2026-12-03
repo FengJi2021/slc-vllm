@@ -6,13 +6,16 @@ item when it's done; its record is the PR and the benchmark row.
 
 ## Latency (MPS)
 
-1. **Stop copying the KV history every decode step.** MPS/CPU decode gathers
-   each sequence's full history and repeats its KV heads in every layer
-   (`layers/attention.py`), so decode slows as the context grows (26 tok/s at
-   128 prompt tokens, 13 at 1536, on an M4).
-2. **Cut per-step Python overhead in decode.** Profile one decode step
-   (`prepare_decode`, context setup, sampler, `.tolist()` syncs) and remove
-   host work and device syncs from the hot path.
+1. **Stop copying the KV history in SDPA.** MPS/CPU decode reads the history
+   as slices and no longer repeats KV heads, but decode still slows with
+   context (32 tok/s at 128 prompt tokens, 24 at 1536, on an M4). MPS SDPA
+   copies any K/V that isn't one dense block, even a head-major slice: 12 ms
+   a step at 1544 tokens, against 2.6 ms for dense K/V.
+2. **Cut the rest of the decode step.** Measured per step on an M4: linear
+   layers 14 ms, logits 4 ms, norms 2.5 ms (`F.rms_norm` took 0.9 ms with the
+   same output in a microbenchmark), NaN/min/max checks on the logits 1.3 ms,
+   input preparation and host reads 1.2 ms. `prepare_decode` can also pass
+   `block_tables_host` to save a device read.
 3. **Metal kernels where SDPA isn't enough**, e.g. paged decode attention
    (custom Metal via `torch.mps` or an MLX backend), only after 1 and 2 are
    measured.
