@@ -6,7 +6,7 @@ from unittest.mock import PropertyMock, patch
 
 import torch
 
-from dvllm.layers.attention import Attention
+from dvllm.layers.attention import Attention, sdpa
 from dvllm.utils.context import Context, get_context, reset_context, set_context
 
 
@@ -248,6 +248,36 @@ class AttentionReference(unittest.TestCase):
                 )
                 self.attn._store_kvcache(k[:0], v[:0], empty)
                 torch.testing.assert_close(self.attn.k_cache.flatten(0, 1)[slots], k)
+
+
+class LongHistory(unittest.TestCase):
+    device = os.environ.get("DVLLM_TEST_DEVICE", "cpu")
+
+    def test_few_queries_over_long_history(self):
+        # On MPS this must not reach the kernel that garbles long histories.
+        torch.manual_seed(3)
+        native = torch.nn.functional.scaled_dot_product_attention
+        for rows, length in ((1, 1023), (1, 1024), (3, 1100)):
+            for masked in (False, True):
+                with self.subTest(rows=rows, length=length, masked=masked):
+                    q = torch.randn(1, 4, rows, 8, device=self.device)
+                    k, v = torch.randn(2, 1, 4, length, 8, device=self.device)
+                    mask = None
+                    if masked:
+                        mask = torch.rand(rows, length, device=self.device) > 0.3
+                    with patch(
+                        "torch.nn.functional.scaled_dot_product_attention",
+                        side_effect=native,
+                    ) as call:
+                        out = sdpa(q, k, v, 0.5, mask)
+                    if self.device == "mps" and length >= 1024:
+                        self.assertGreater(call.call_args.args[0].shape[2], 8)
+                    scores = q @ k.transpose(-2, -1) * 0.5
+                    if masked:
+                        scores = scores.masked_fill(~mask, -float("inf"))
+                    torch.testing.assert_close(
+                        out, scores.softmax(-1) @ v, rtol=1e-4, atol=1e-5
+                    )
 
 
 class FlashPrefillInterface(unittest.TestCase):
