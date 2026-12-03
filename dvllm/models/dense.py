@@ -8,7 +8,7 @@ import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.modeling_rope_utils import ROPE_INIT_FUNCTIONS
 
-from dvllm.layers.attention import Attention
+from dvllm.layers.attention import Attention, sdpa
 from dvllm.utils.context import get_context
 
 
@@ -108,11 +108,12 @@ class WindowAttention(Attention):
                 # the first scale it saw for these shapes (torch 2.9.1), so a
                 # second model in the process would silently get the wrong one.
                 # SDPA's default, head_dim**-0.5, depends only on the shapes.
-                out = F.scaled_dot_product_attention(
+                out = sdpa(
                     queries * (self.scale * self.head_dim**0.5),
                     keys,
                     values,
-                    attn_mask=mask,
+                    scale=None,
+                    mask=mask,
                 )
             pieces.append(out)
         return torch.cat(pieces, dim=2).squeeze(0).transpose(0, 1)
