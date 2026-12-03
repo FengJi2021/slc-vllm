@@ -52,7 +52,8 @@ def main():
     q = torch.randn(2, 16, 128, device=device, dtype=dtype)
     lengths_host = (513, 255)
     lengths = torch.tensor(lengths_host, device=device, dtype=torch.int32)
-    tables = torch.tensor([[2, 0, 3], [1, -1, -1]], device=device, dtype=torch.int32)
+    tables_host = ([2, 0, 3], [1, -1, -1])
+    tables = torch.tensor(tables_host, device=device, dtype=torch.int32)
 
     def sync():
         if device.type == "mps":
@@ -91,6 +92,7 @@ def main():
             context_lens=lengths,
             block_tables=tables,
             context_lens_host=lengths_host if host else None,
+            block_tables_host=tables_host if host else None,
         )
         for _ in range(args.layers):
             attn._fallback_decode_attention(q, attn.k_cache, attn.v_cache, ctx)

@@ -170,22 +170,28 @@ class Attention(nn.Module):
             )
         return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=2)
 
+    @staticmethod
+    def _read_history(cache, runs):
+        """One sequence's history as [1, kv_heads, length, head_dim]."""
+        # Slices avoid indexing whole pages. Transposing before the cat leaves
+        # a contiguous result, so SDPA doesn't copy the history a second time.
+        flat = cache.flatten(0, 1)
+        parts = [flat[start:end].transpose(0, 1) for start, end in runs]
+        history = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        return history.unsqueeze(0)
+
     def _fallback_decode_attention(self, q, k_cache, v_cache, context):
-        # Input preparation supplies host lengths, or legacy callers copy once
+        # Input preparation supplies host metadata, or legacy callers copy once
         # per Context, avoiding per-sequence synchronization in every layer.
-        lengths = context.host_values("context_lens")
         outs = []
-        for i, length in enumerate(lengths):
-            k_i, v_i = self._gather_cache(
-                k_cache, v_cache, context.block_tables[i], length
-            )
+        for i, runs in enumerate(context.history_runs(k_cache.size(1))):
             # Query heads that share a KV head become extra query rows of that
             # head. Decode has one token and no mask, so this equals repeating
             # the KV heads without copying the whole history per group.
             out = F.scaled_dot_product_attention(
                 q[i].reshape(1, self.num_kv_heads, -1, self.head_dim),
-                k_i.permute(1, 0, 2).unsqueeze(0),
-                v_i.permute(1, 0, 2).unsqueeze(0),
+                self._read_history(k_cache, runs),
+                self._read_history(v_cache, runs),
                 attn_mask=None,
                 is_causal=False,
                 scale=self.scale,
