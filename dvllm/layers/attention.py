@@ -179,16 +179,13 @@ class Attention(nn.Module):
             k_i, v_i = self._gather_cache(
                 k_cache, v_cache, context.block_tables[i], length
             )
-            k_i = k_i.permute(1, 0, 2).unsqueeze(0)
-            v_i = v_i.permute(1, 0, 2).unsqueeze(0)
-            if self.num_heads != self.num_kv_heads:
-                factor = self.num_heads // self.num_kv_heads
-                k_i = k_i.repeat_interleave(factor, dim=1)
-                v_i = v_i.repeat_interleave(factor, dim=1)
+            # Query heads that share a KV head become extra query rows of that
+            # head. Decode has one token and no mask, so this equals repeating
+            # the KV heads without copying the whole history per group.
             out = F.scaled_dot_product_attention(
-                q[i].unsqueeze(0).unsqueeze(2),
-                k_i,
-                v_i,
+                q[i].reshape(1, self.num_kv_heads, -1, self.head_dim),
+                k_i.permute(1, 0, 2).unsqueeze(0),
+                v_i.permute(1, 0, 2).unsqueeze(0),
                 attn_mask=None,
                 is_causal=False,
                 scale=self.scale,
