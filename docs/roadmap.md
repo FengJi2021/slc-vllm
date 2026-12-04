@@ -28,9 +28,9 @@ item when it's done; its record is the PR and the benchmark row.
 
 ## Model coverage
 
-6. **Model dispatch on `model_type`** and a second architecture (e.g. Llama
-   or Qwen2.5), each with parity.
-7. **Larger Qwen3 sizes** (1.7B, 4B, 8B) on MPS within memory, then
+6. **Gemma3 parity on published weights.** Gemma3 is experimental until a
+   Google checkpoint (gated) passes `test/parity.py`; see [models.md](models.md).
+7. **Larger Qwen3 sizes** (4B, 8B) on MPS within memory, then
    quantized weights (int8 / int4) to reach the sizes mlx-lm runs.
 
 ## Infra

@@ -9,7 +9,7 @@ with their tokenizer files, and `tensor_parallel_size=1`.
 | Qwen3 dense | `qwen3` | Existing Q/K norm and fused QKV path, with config-sized heads and RMS epsilon | Published 0.6B and 1.7B checkpoints passed CPU and MPS greedy parity against HF CPU. The 4B config passed a parameter shape check. |
 | Qwen2 / Qwen2.5 dense | `qwen2` | Biased Q/K/V, unbiased output projection, tied/untied heads | Published Qwen2.5-0.5B-Instruct passed same-device CPU and MPS greedy parity. The MPS comparison against HF CPU has one failing case. |
 | Llama, including Llama 3.2 text | `llama` | Standard, linear and Llama3 scaled RoPE, with tied/untied heads | Locally generated tiny HF weights passed float32 logit parity on CPU and MPS. Published weights remain unverified. |
-| Gemma3 text, including 1B | `gemma3_text` | Offset RMSNorm, embedding scaling, extra residual norms, global/local RoPE, sliding windows, final logit softcap | Locally generated tiny HF weights passed float32 logit parity on CPU and MPS. Published weights remain unverified. |
+| Gemma3 text, including 1B (**experimental**) | `gemma3_text` | Offset RMSNorm, embedding scaling, extra residual norms, global/local RoPE, sliding windows, final logit softcap | Locally generated tiny HF weights passed float32 logit parity on CPU and MPS. Published weights are gated by Google's license and have not been run, so the real tokenizer, chat template and bf16 output are unverified. |
 
 Qwen3.5/hybrid, Qwen3-Next, MoE, multimodal `gemma3`, quantized checkpoint
 formats and unknown architectures fail explicitly. Qwen3's existing path only
