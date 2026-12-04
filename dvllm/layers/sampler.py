@@ -1,69 +1,57 @@
 import torch
 from torch import nn
-import logging
 
-logger = logging.getLogger(__name__)
+from dvllm.sparams import SParams
 
 
 class Sampler(nn.Module):
-    def __init__(self):
-        super().__init__()
+    """One next-token row and independent sampling settings per sequence."""
 
-    def forward(
-        self, logits: torch.Tensor, temperatures: torch.Tensor, seq_chunk: int = 32
-    ):
-        """
-        logits: [B, L, V]，代表每个序列的每个位置的预测分布
-        temperatures: [B] 或 [B, 1]
-
-        返回: [B, L] 张量，每个位置采样一个 token
-        """
-        # in case of decode only next token logits
-        if logits.dim() == 2:
-            logits = logits.unsqueeze(0)
-
-        B, L, V = logits.shape
-
-        # 处理 temperatures 形状
-        if temperatures is None:
-            temperatures = torch.ones(B, device=logits.device)
-
-        if temperatures.dim() == 1:
-            temperatures = temperatures.unsqueeze(-1)  # [B] -> [B, 1]
-
-        # 确保 temperatures 能够与 logits 正确广播
-        # logits: [B, L, V], temperatures: [B, 1] -> 需要广播到 [B, L, V]
-        # 但如果 B != logits.shape[0]，则 flatten
-        if temperatures.shape[0] != logits.shape[0]:
-            # temperatures 的 batch 与 logits 的 batch 不匹配
-            # 这种情况下可能所有序列被 flatten 成一个更大的 batch
-            # 需要根据 temperatures 的长度重新处理
-            logger.warning(
-                f"temperature B ({temperatures.shape[0]}) != logits B ({logits.shape[0]}), reshaping"
+    @torch.inference_mode()
+    def forward(self, logits, temperatures=None, *, seqs=None):
+        if logits.ndim != 2:
+            raise ValueError("sampler expects [num_sequences, vocab] logits")
+        if seqs is not None and len(seqs) != len(logits):
+            raise ValueError("one sequence is required for every logit row")
+        if temperatures is not None and len(temperatures) != len(logits):
+            raise ValueError("one temperature is required for every logit row")
+        sampled = []
+        for row, logits_row in enumerate(logits):
+            cfg = (
+                seqs[row].sampling_params
+                if seqs is not None
+                else SParams(
+                    temperature=(
+                        float(temperatures[row]) if temperatures is not None else 1.0
+                    )
+                )
             )
-            # 假设 logits 已经 flatten 成 [1, total_len, V]，temperatures 是每个序列一个
-            # 我们需要展开 logits 或者复制 temperatures
-            # 为简单起见，假设所有序列用同一个 temperature（第一个）
-            temperatures = temperatures[:1]
-
-        logits_float = logits.float()  # [B, L, V]
-
-        # 应用 temperature scaling: logits / T
-        # 确保广播兼容性：[B, L, V] / [B, 1] -> [B, L, V]
-        scaled_logits = logits_float / temperatures.reshape(
-            -1, 1, 1
-        )  # [B, 1, 1] 显式广播
-
-        # 计算概率
-        probs = torch.softmax(scaled_logits, dim=-1)  # [B, L, V]
-
-        # Gumbel-max sampling：采样所有位置
-        gumbel_noise = torch.empty_like(probs).exponential_().clamp_min_(1e-10)
-        sampled = (probs / gumbel_noise).argmax(dim=-1)  # [B, L]
-
-        logger.debug(
-            f"Sampler: logits shape={logits.shape}, sampled shape={sampled.shape}"
+            x = logits_row.float()
+            if seqs is not None and (cfg.presence_penalty or cfg.frequency_penalty):
+                hist = seqs[row].completion_token_ids
+                if hist:
+                    counts = torch.bincount(
+                        torch.tensor(hist, device=x.device), minlength=x.numel()
+                    ).to(x.dtype)
+                    x = x - cfg.frequency_penalty * counts
+                    x = x - cfg.presence_penalty * (counts > 0).to(x.dtype)
+            if cfg.temperature < 1e-4:
+                sampled.append(x.argmax())
+                continue
+            x = x / cfg.temperature
+            if 0 < cfg.top_k < x.numel():
+                vals, indices = torch.topk(x, cfg.top_k)
+            else:
+                vals, indices = torch.sort(x, descending=True)
+            if cfg.top_p < 1.0:
+                probs = torch.softmax(vals, dim=-1)
+                vals = vals.masked_fill(
+                    (probs.cumsum(-1) - probs) > cfg.top_p, float("-inf")
+                )
+            choice = torch.multinomial(torch.softmax(vals, dim=-1), 1)
+            sampled.append(indices[choice].squeeze(0))
+        return (
+            torch.stack(sampled)
+            if sampled
+            else logits.new_empty((0,), dtype=torch.long)
         )
-        logger.debug(f"Sampler: sampled tokens (first seq): {sampled[0]}")
-
-        return sampled  # [B, L]

@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 
 class TransfomerBlock(nn.Module):
     def __init__(
-        self, hidden_size, num_heads, num_kv_heads, head_dim, ff_hidden_size, scaling
+        self, hidden_size, num_heads, num_kv_heads, head_dim, ff_hidden_size, scaling,
+        eps=DEFAULT_EPS,
     ):
         super().__init__()
         # set variables
@@ -50,12 +51,12 @@ class TransfomerBlock(nn.Module):
 
         # attention norm
         # TODO eps from config?
-        self.attn_norm = RMSNorm(hidden_size, eps=DEFAULT_EPS)
-        self.ffn_norm = RMSNorm(hidden_size, eps=DEFAULT_EPS)
+        self.attn_norm = RMSNorm(hidden_size, eps=eps)
+        self.ffn_norm = RMSNorm(hidden_size, eps=eps)
 
         # q, k norm
-        self.q_norm = RMSNorm(head_dim, eps=DEFAULT_EPS)
-        self.k_norm = RMSNorm(head_dim, eps=DEFAULT_EPS)
+        self.q_norm = RMSNorm(head_dim, eps=eps)
+        self.k_norm = RMSNorm(head_dim, eps=eps)
 
         # FFN
         # gate/up -> activation -> down
@@ -324,6 +325,7 @@ class Qwen3Model(nn.Module):
                 head_dim=self.head_dim,
                 ff_hidden_size=ff_hidden,
                 scaling=(1.0 / math.sqrt(self.head_dim)),
+                eps=config.rms_norm_eps,
             )
             # set layer id
             layer.layer_id = i
@@ -421,7 +423,16 @@ class Qwen3ForCausalLM_V2(nn.Module):
         batch_chunk: int = 1,
         seq_chunk: int = 32,
         vocab_chunk: int = 512,
+        indices: T = None,
+        all_tokens: bool = False,
     ) -> T:
+        # Explicit row selection precedes projection; decode can request all rows.
+        if indices is not None or all_tokens:
+            hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
+            if indices is not None:
+                hidden = hidden[indices]
+            return F.linear(hidden, self.lm_head.weight)
+
         """
         MPS: calculate once on GPU
         CUDA: calcuate by chunk

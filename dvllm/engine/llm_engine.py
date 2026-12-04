@@ -3,7 +3,7 @@ import atexit
 from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, GenerationConfig
 import torch.multiprocessing as mp
 
 from dvllm.config import Config
@@ -47,7 +47,20 @@ class LLMEngine:
         self.model_runner = RunModel(config, 0, self.events)
         logger.debug(f"!!!!!!event:{self.events}")
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-        config.eos = self.tokenizer.eos_token_id
+        eos = getattr(config.hf_config, "eos_token_id", None)
+        try:
+            eos = (
+                GenerationConfig.from_pretrained(
+                    config.model, local_files_only=True
+                ).eos_token_id
+                or eos
+            )
+        except OSError:
+            pass
+        eos_ids = eos if isinstance(eos, list) else [eos]
+        config.eos = sorted(
+            {i for i in [*eos_ids, self.tokenizer.eos_token_id] if isinstance(i, int)}
+        )
         self.scheduler = Scheduler(config)
         logger.debug(f"scheduler:{self.scheduler}")
         # 支持诊断 dump_path
@@ -55,8 +68,11 @@ class LLMEngine:
         atexit.register(self.exit)
 
     def exit(self):
-        self.model_runner.exit()
-        del self.model_runner
+        runner = getattr(self, "model_runner", None)
+        if runner is None:
+            return
+        self.model_runner = None
+        runner.call("exit")
         for p in self.ps:
             p.join()
 
@@ -65,15 +81,23 @@ class LLMEngine:
             prompt = self.tokenizer.encode(prompt)
         seq = Sequence(prompt, sparams)
         self.scheduler.add(seq)
+        return seq.seq_id
 
     def step(self):
         seqs, is_prefill = self.scheduler.schedule()
-        token_ids = self.model_runner.call("run", seqs, is_prefill, self.dump_path)
-        self.scheduler.postprocess(seqs, token_ids)
+        num_tokens = (
+            sum(seq.num_scheduled_tokens for seq in seqs) if is_prefill else -len(seqs)
+        )
+        try:
+            token_ids = self.model_runner.call("run", seqs, is_prefill, self.dump_path)
+            self.scheduler.postprocess(seqs, token_ids)
+        except Exception:
+            for seq in list(self.scheduler.running) + list(self.scheduler.waiting):
+                self.scheduler.abort(seq)
+            raise
         outputs = [
             (seq.seq_id, seq.completion_token_ids) for seq in seqs if seq.is_finished
         ]
-        num_tokens = sum(len(seq) for seq in seqs) if is_prefill else -len(seqs)
         return outputs, num_tokens
 
     def is_finished(self):
@@ -91,11 +115,21 @@ class LLMEngine:
         if not isinstance(sparams, list):
             sparams = [sparams] * len(prompts)
 
+        if len(prompts) != len(sparams):
+            raise ValueError("one sampling configuration is required per prompt")
+
         # Enqueue prompts as Sequence objects into the scheduler.
         # If we don't add the requests, the scheduler will be empty and
         # generate() will return immediately with empty outputs.
-        for prompt, sp in zip(prompts, sparams):
-            self.add_request(prompt, sp)
+        queued = len(self.scheduler.waiting)
+        try:
+            for prompt, sp in zip(prompts, sparams):
+                self.add_request(prompt, sp)
+        except Exception:
+            # A rejected prompt must not leave its neighbours for the next call.
+            for seq in list(self.scheduler.waiting)[queued:]:
+                self.scheduler.abort(seq)
+            raise
 
         # 改这里：outputs 用字典存储
         outputs: dict[int, list[int]] = {}

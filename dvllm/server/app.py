@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 import json
+import math
+import queue
 import logging
 import re
 import time
@@ -24,7 +26,9 @@ TOOL_CALL_RE = re.compile(r"<tool_call>\s*(.*?)\s*(?:</tool_call>|$)", re.S)
 
 
 class APIError(Exception):
-    def __init__(self, message: str, status: int = 400, code: str | None = None, param=None):
+    def __init__(
+        self, message: str, status: int = 400, code: str | None = None, param=None
+    ):
         super().__init__(message)
         self.message, self.status, self.code, self.param = message, status, code, param
 
@@ -61,7 +65,9 @@ def _normalize_messages(raw: Any) -> list[dict]:
     out = []
     for m in raw:
         if not isinstance(m, dict) or "role" not in m:
-            raise APIError("each message must be an object with a 'role'", param="messages")
+            raise APIError(
+                "each message must be an object with a 'role'", param="messages"
+            )
         role = m["role"]
         if role == "developer":
             role = "system"
@@ -76,7 +82,12 @@ def _normalize_messages(raw: Any) -> list[dict]:
                         args = json.loads(args)
                     except Exception:
                         pass
-                calls.append({"type": "function", "function": {"name": fn.get("name", ""), "arguments": args}})
+                calls.append(
+                    {
+                        "type": "function",
+                        "function": {"name": fn.get("name", ""), "arguments": args},
+                    }
+                )
             msg["tool_calls"] = calls
         if role == "tool" and m.get("tool_call_id"):
             msg["tool_call_id"] = m["tool_call_id"]
@@ -92,6 +103,8 @@ def _num(body, key, default, cast=float, lo=None, hi=None):
         v = cast(v)
     except (TypeError, ValueError):
         raise APIError(f"'{key}' must be a number", param=key)
+    if not math.isfinite(v):
+        raise APIError(f"'{key}' must be finite", param=key)
     if (lo is not None and v < lo) or (hi is not None and v > hi):
         raise APIError(f"'{key}' out of range [{lo}, {hi}]", param=key)
     return v
@@ -117,7 +130,7 @@ def split_reasoning(text: str, final: bool) -> tuple[str, str]:
         if not final:
             text = text[: len(text) - _partial_suffix_len(text, [THINK_CLOSE])]
         return "", text
-    body = stripped[len(THINK_OPEN):]
+    body = stripped[len(THINK_OPEN) :]
     if THINK_CLOSE in body:
         r, c = body.split(THINK_CLOSE, 1)
         return r.strip("\n"), c.lstrip()
@@ -143,7 +156,11 @@ def extract_tool_calls(content: str) -> tuple[str, list[dict]]:
                     "type": "function",
                     "function": {
                         "name": name,
-                        "arguments": args if isinstance(args, str) else json.dumps(args, ensure_ascii=False),
+                        "arguments": (
+                            args
+                            if isinstance(args, str)
+                            else json.dumps(args, ensure_ascii=False)
+                        ),
                     },
                 }
             )
@@ -168,16 +185,19 @@ def create_app(
     @asynccontextmanager
     async def lifespan(_app):
         worker.start()
-        yield
+        try:
+            yield
+        finally:
+            await asyncio.to_thread(worker.close)
 
     app = FastAPI(title="dvllm OpenAI-compatible server", lifespan=lifespan)
     tokenizer = worker.tokenizer
     created = int(time.time())
-    stop_token_ids = {
-        i
-        for i in [tokenizer.eos_token_id, *tokenizer.convert_tokens_to_ids(["<|im_end|>", "<|endoftext|>"])]
-        if isinstance(i, int) and i >= 0
-    }
+    eos = worker.scheduler.eos
+    stop_token_ids = set(eos if isinstance(eos, (tuple, list, set)) else [eos])
+    if isinstance(tokenizer.eos_token_id, int):
+        stop_token_ids.add(tokenizer.eos_token_id)
+    stop_token_ids = {i for i in stop_token_ids if isinstance(i, int) and i >= 0}
 
     @app.exception_handler(APIError)
     async def _api_error(_, exc: APIError):
@@ -187,12 +207,22 @@ def create_app(
     async def _auth(request: Request, call_next):
         if api_key and request.url.path.startswith("/v1/"):
             if request.headers.get("authorization", "") != f"Bearer {api_key}":
-                return _err("Invalid API key", 401, "invalid_api_key", type_="authentication_error")
+                return _err(
+                    "Invalid API key",
+                    401,
+                    "invalid_api_key",
+                    type_="authentication_error",
+                )
         return await call_next(request)
 
     @app.get("/health")
     async def health():
-        return {"status": "ok", "model": served_model_name, "device": device, "queue": worker.queue_size()}
+        return {
+            "status": "ok",
+            "model": served_model_name,
+            "device": device,
+            "queue": worker.queue_size(),
+        }
 
     @app.get("/v1/models")
     async def models():
@@ -233,7 +263,11 @@ def create_app(
 
         try:
             prompt = tokenizer.apply_chat_template(
-                messages, tools=tools, tokenize=False, add_generation_prompt=True, **tmpl_kwargs
+                messages,
+                tools=tools,
+                tokenize=False,
+                add_generation_prompt=True,
+                **tmpl_kwargs,
             )
         except Exception as e:
             if tools is None:
@@ -267,7 +301,9 @@ def create_app(
 
         # Qwen3 recommended defaults (non-thinking: 0.7/0.8, thinking: 0.6/0.95), top_k 20.
         sampling = SamplingConfig(
-            temperature=_num(body, "temperature", 0.6 if thinking else 0.7, lo=0.0, hi=2.0),
+            temperature=_num(
+                body, "temperature", 0.6 if thinking else 0.7, lo=0.0, hi=2.0
+            ),
             top_p=_num(body, "top_p", 0.95 if thinking else 0.8, lo=0.0, hi=1.0) or 1.0,
             top_k=_num(body, "top_k", 20, int, lo=-1),
             presence_penalty=_num(body, "presence_penalty", 0.0, lo=-2.0, hi=2.0),
@@ -291,7 +327,12 @@ def create_app(
             loop=loop,
             events=asyncio.Queue(),
         )
-        worker.submit(job)
+        try:
+            worker.submit(job)
+        except queue.Full:
+            raise APIError(
+                "request queue is full", status=503, code="server_overloaded"
+            )
 
         req_id = f"chatcmpl-{uuid.uuid4().hex}"
         model = served_model_name
@@ -332,7 +373,12 @@ def create_app(
                 "created": int(time.time()),
                 "model": model,
                 "choices": [
-                    {"index": 0, "message": message, "logprobs": None, "finish_reason": finish_reason}
+                    {
+                        "index": 0,
+                        "message": message,
+                        "logprobs": None,
+                        "finish_reason": finish_reason,
+                    }
                 ],
                 "usage": usage(stats),
                 "system_fingerprint": None,
@@ -347,9 +393,18 @@ def create_app(
                 "created": int(time.time()),
                 "model": model,
                 "system_fingerprint": None,
-                "choices": [{"index": 0, "delta": delta, "logprobs": None, "finish_reason": finish_reason}]
-                if choices
-                else [],
+                "choices": (
+                    [
+                        {
+                            "index": 0,
+                            "delta": delta,
+                            "logprobs": None,
+                            "finish_reason": finish_reason,
+                        }
+                    ]
+                    if choices
+                    else []
+                ),
             }
             if usage_obj is not None:
                 obj["usage"] = usage_obj
@@ -368,10 +423,10 @@ def create_app(
                     c = c[: len(c) - _partial_suffix_len(c, [TOOL_OPEN])]
                 out = []
                 if r.startswith(sent_r) and len(r) > len(sent_r):
-                    out.append(chunk({"reasoning_content": r[len(sent_r):]}))
+                    out.append(chunk({"reasoning_content": r[len(sent_r) :]}))
                     sent_r = r
                 if c.startswith(sent_c) and len(c) > len(sent_c):
-                    out.append(chunk({"content": c[len(sent_c):]}))
+                    out.append(chunk({"content": c[len(sent_c) :]}))
                     sent_c = c
                 return out
 
@@ -383,7 +438,14 @@ def create_app(
                         for s in deltas(ev[1], final=False):
                             yield s
                     elif ev[0] == "error":
-                        err = {"error": {"message": ev[1], "type": "server_error", "param": None, "code": None}}
+                        err = {
+                            "error": {
+                                "message": ev[1],
+                                "type": "server_error",
+                                "param": None,
+                                "code": None,
+                            }
+                        }
                         yield f"data: {json.dumps(err)}\n\n"
                         break
                     elif ev[0] == "done":
@@ -401,9 +463,9 @@ def create_app(
                         else:
                             r, _ = split_reasoning(text, final=True)
                             if r.startswith(sent_r) and len(r) > len(sent_r):
-                                yield chunk({"reasoning_content": r[len(sent_r):]})
+                                yield chunk({"reasoning_content": r[len(sent_r) :]})
                             if c.startswith(sent_c) and len(c) > len(sent_c):
-                                yield chunk({"content": c[len(sent_c):]})
+                                yield chunk({"content": c[len(sent_c) :]})
                             yield chunk(
                                 {
                                     "tool_calls": [

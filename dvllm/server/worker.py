@@ -1,24 +1,7 @@
-"""Single-threaded generation worker that owns the dvllm engine.
+"""One engine thread with bounded opt-in continuous request batching.
 
-Why serialize?
-  The dvllm engine is a learning implementation and is not safe to drive from
-  several threads, and its batched paths are not yet correct for a server:
-
-  * Multi-sequence prefill only samples one token (``compute_logits`` keeps
-    the last position of the flattened batch), so batched prefill would
-    hand the wrong token to the wrong request.
-  * The built-in ``Sampler`` applies a single temperature to the whole batch.
-  * The non-CUDA prefill attention ignores prefix-cached KV blocks, so a
-    prefix-cache hit (e.g. two requests sharing a long system prompt) would
-    produce garbage. CUDA prefix reuse is unvalidated too: its flash-attn
-    paged-prefill inputs need a separate CUDA correctness check.
-
-  So the server runs exactly one sequence at a time on a dedicated thread,
-  clears the prefix-cache hash table before each request, and replaces the
-  engine sampler with a per-request one that supports temperature / top_p /
-  top_k / presence & frequency penalties. Concurrent HTTP requests queue up
-  (FIFO) instead of crashing. Each ``engine.step()`` produces one token, so
-  streaming is truly incremental.
+Every request owns its sampling and streaming state. The engine is only
+called on this thread; arrivals and cancellations are observed between steps.
 """
 
 from __future__ import annotations
@@ -29,12 +12,11 @@ import queue
 import threading
 import time
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 
-import torch
-from torch import nn
-
-from dvllm.engine.seq import Sequence, SequenceStatus
+from dvllm.engine.seq import Sequence
 from dvllm.sparams import SParams
+from dvllm.layers.sampler import Sampler
 
 logger = logging.getLogger(__name__)
 
@@ -48,48 +30,25 @@ class SamplingConfig:
     frequency_penalty: float = 0.0
 
 
-class RequestSampler(nn.Module):
-    """Sampler for a single running sequence, configured per request."""
+class RequestSampler(Sampler):
+    """Compatibility adapter for older single-request parity tools."""
 
     def __init__(self):
         super().__init__()
         self.cfg = SamplingConfig()
-        self.seq: Sequence | None = None
+        self.seq = None
 
-    @torch.inference_mode()
-    def forward(self, logits: torch.Tensor, temperatures=None) -> torch.Tensor:
-        cfg = self.cfg
-        vocab = logits.shape[-1]
-        # One sequence at a time: the next-token logits are the last row.
-        x = logits.reshape(-1, vocab)[-1].float()
-
-        if self.seq is not None and (cfg.presence_penalty or cfg.frequency_penalty):
-            hist = self.seq.completion_token_ids
-            if hist:
-                counts = torch.bincount(
-                    torch.tensor(hist, device=x.device), minlength=vocab
-                )[:vocab].to(x.dtype)
-                x = x - cfg.frequency_penalty * counts
-                x = x - cfg.presence_penalty * (counts > 0).to(x.dtype)
-
-        if cfg.temperature < 1e-4:
-            token = x.argmax()
-            return token.view(1, 1)
-
-        x = x / cfg.temperature
-        if 0 < cfg.top_k < vocab:
-            vals, idx = torch.topk(x, cfg.top_k)  # sorted descending
-        else:
-            vals, idx = torch.sort(x, descending=True)
-        if cfg.top_p < 1.0:
-            probs = torch.softmax(vals, dim=-1)
-            cum = torch.cumsum(probs, dim=-1)
-            # drop tokens whose preceding mass already exceeds top_p
-            # (always keeps the most likely token)
-            vals = vals.masked_fill((cum - probs) > cfg.top_p, float("-inf"))
-        probs = torch.softmax(vals, dim=-1)
-        choice = torch.multinomial(probs, 1)
-        return idx[choice].view(1, 1)
+    def forward(self, logits, temperatures=None, *, seqs=None):
+        if seqs is not None and len(seqs) != 1:
+            raise ValueError(
+                "RequestSampler supports one request; use Sampler for batches"
+            )
+        seq = self.seq or (seqs[0] if seqs else None)
+        state = SimpleNamespace(
+            sampling_params=SParams(**vars(self.cfg)),
+            completion_token_ids=seq.completion_token_ids if seq is not None else [],
+        )
+        return super().forward(logits.reshape(-1, logits.shape[-1])[-1:], seqs=[state])
 
 
 @dataclass
@@ -119,138 +78,156 @@ def _partial_suffix_len(text: str, needles: list[str]) -> int:
     return best
 
 
-class EngineWorker:
-    """Owns the engine; processes one job at a time on a background thread."""
+@dataclass
+class _Active:
+    job: Job
+    seq: Sequence
+    started_at: float = field(default_factory=time.perf_counter)
+    first_at: float | None = None
+    emitted_len: int = 0
+    observed_tokens: int = 0
 
-    def __init__(self, engine):
+
+class EngineWorker:
+    """The default remains serialized; max_active > 1 opts into batching."""
+
+    def __init__(self, engine, max_active=1, max_queue_size=128):
+        if max_active < 1 or max_queue_size < 1:
+            raise ValueError("worker limits must be positive")
+        if max_active > engine.scheduler.max_num_seqs:
+            raise ValueError("worker concurrency exceeds scheduler capacity")
         self.engine = engine
         self.tokenizer = engine.tokenizer
         self.scheduler = engine.scheduler
-        self.sampler = RequestSampler()
-        # Replace the engine's sampler (temperature-only, one temp per batch).
-        engine.model_runner.sampler = self.sampler
-        self.jobs: queue.Queue[Job | None] = queue.Queue()
-        self.busy = False
-        self.thread = threading.Thread(target=self._loop, name="dvllm-worker", daemon=True)
+        self.max_active = max_active
+        self.jobs: queue.Queue[Job | None] = queue.Queue(maxsize=max_queue_size)
+        self.active: dict[int, _Active] = {}
+        self.stopping = threading.Event()
+        self.thread = threading.Thread(
+            target=self._loop, name="dvllm-worker", daemon=True
+        )
 
     def start(self):
         self.thread.start()
 
+    def close(self):
+        self.stopping.set()
+        if self.thread.is_alive():
+            self.thread.join()
+
     def submit(self, job: Job):
-        self.jobs.put(job)
+        self.jobs.put_nowait(job)
 
     def queue_size(self) -> int:
-        return self.jobs.qsize() + (1 if self.busy else 0)
+        return self.jobs.qsize() + len(self.active)
 
-    # ------------------------------------------------------------------ #
+    def _abort(self, seq):
+        self.scheduler.abort(seq)
+
+    def _admit(self, job):
+        if job.cancelled.is_set():
+            return
+        try:
+            sp = SParams(max_tokens=job.max_tokens, **vars(job.sampling))
+            seq = Sequence(job.prompt_ids, sp)
+            self.scheduler.add(seq)
+            self.active[seq.seq_id] = _Active(job, seq)
+        except Exception as exc:
+            job.emit("error", f"{type(exc).__name__}: {exc}")
+
     def _loop(self):
-        while True:
-            job = self.jobs.get()
-            if job is None:
-                return
-            if job.cancelled.is_set():
-                continue
-            self.busy = True
-            try:
-                self._run(job)
-            except Exception as e:  # keep the worker alive
-                logger.exception("generation failed")
-                self._reset_scheduler()
-                job.emit("error", f"{type(e).__name__}: {e}")
-            finally:
-                self.busy = False
-                self.sampler.seq = None
+        try:
+            while not self.stopping.is_set():
+                if not self.active:
+                    try:
+                        job = self.jobs.get(timeout=0.1)
+                    except queue.Empty:
+                        continue
+                    if job is None:
+                        break
+                    self._admit(job)
+                while len(self.active) < self.max_active:
+                    try:
+                        job = self.jobs.get_nowait()
+                    except queue.Empty:
+                        break
+                    if job is None:
+                        self.stopping.set()
+                        break
+                    self._admit(job)
+                for key, state in list(self.active.items()):
+                    if state.job.cancelled.is_set():
+                        self._abort(state.seq)
+                        del self.active[key]
+                if not self.active or self.stopping.is_set():
+                    continue
+                try:
+                    self.engine.step()
+                    for key, state in list(self.active.items()):
+                        if self._advance(state):
+                            del self.active[key]
+                except Exception as exc:
+                    logger.exception("generation failed")
+                    # A failed batched forward may have written any page in the
+                    # batch. Release all residents and invalidate cached hashes.
+                    for state in self.active.values():
+                        self._abort(state.seq)
+                        state.job.emit("error", f"{type(exc).__name__}: {exc}")
+                    self.active.clear()
+                    self.scheduler.block_manager.hash_to_block_id.clear()
+        finally:
+            for state in self.active.values():
+                self._abort(state.seq)
+                state.job.emit("error", "server shutting down")
+            self.active.clear()
+            while True:
+                try:
+                    job = self.jobs.get_nowait()
+                except queue.Empty:
+                    break
+                if job is not None and not job.cancelled.is_set():
+                    job.emit("error", "server shutting down")
 
-    def _reset_scheduler(self):
-        sch = self.scheduler
-        for seq in list(sch.running) + list(sch.waiting):
-            if seq.block_table:
-                sch.block_manager.deallocate(seq)
-            seq.status = SequenceStatus.FINISHED
-        sch.running.clear()
-        sch.waiting.clear()
-
-    def _abort(self, seq: Sequence):
-        sch = self.scheduler
-        if seq in sch.running:
-            sch.block_manager.deallocate(seq)
-            sch.running.remove(seq)
-        elif seq in sch.waiting:
-            sch.waiting.remove(seq)
-        seq.status = SequenceStatus.FINISHED
-
-    def _run(self, job: Job):
-        tok = self.tokenizer
-        sch = self.scheduler
-        t_start = time.perf_counter()
-
-        # Prefix caching is unsafe with the non-CUDA attention path (see module
-        # docstring), so forget all cached block hashes before each request.
-        sch.block_manager.hash_to_block_id.clear()
-
-        sp = SParams(
-            temperature=max(job.sampling.temperature, 1e-5),
-            max_tokens=job.max_tokens,
-        )
-        seq = Sequence(job.prompt_ids, sp)
-        self.sampler.cfg = job.sampling
-        self.sampler.seq = seq
-        sch.add(seq)
-
-        finish_reason = None
-        text = ""
-        emitted_len = 0
-        t_first = None
-        stop = job.stop
-        max_stop = max((len(s) for s in stop), default=0)
-
-        while True:
-            if job.cancelled.is_set():
-                self._abort(seq)
-                logger.info("request cancelled after %d tokens", seq.num_completion_tokens)
-                return
-            self.engine.step()
-            if t_first is None:
-                t_first = time.perf_counter()
-
-            ids = seq.completion_token_ids
-            if ids and ids[-1] in job.stop_token_ids:
-                ids = ids[:-1]
-                finish_reason = "stop"
-            elif seq.is_finished:
-                finish_reason = "length"
-
-            text = tok.decode(ids, skip_special_tokens=False)
-
-            if stop:
-                search_from = max(0, emitted_len - max_stop)
-                hits = [i for s in stop if (i := text.find(s, search_from)) != -1]
-                if hits:
-                    text = text[: min(hits)]
-                    finish_reason = "stop"
-
-            if finish_reason is not None:
-                if not seq.is_finished:
-                    self._abort(seq)
-                break
-
-            # Hold back incomplete UTF-8 and possible stop-string prefixes.
+    def _advance(self, state):
+        job, seq = state.job, state.seq
+        if seq.num_completion_tokens == state.observed_tokens:
+            return False  # an incomplete prefill chunk emits no token/event
+        state.observed_tokens = seq.num_completion_tokens
+        if state.first_at is None:
+            state.first_at = time.perf_counter()
+        ids = seq.completion_token_ids
+        reason = None
+        if ids and ids[-1] in job.stop_token_ids:
+            ids = ids[:-1]
+            reason = "stop"
+        elif seq.is_finished:
+            reason = "length"
+        text = self.tokenizer.decode(ids, skip_special_tokens=False)
+        if job.stop:
+            max_stop = max(len(s) for s in job.stop)
+            search_from = max(0, state.emitted_len - max_stop)
+            hits = [i for s in job.stop if (i := text.find(s, search_from)) != -1]
+            if hits:
+                text = text[: min(hits)]
+                reason = "stop"
+        if reason is None:
             safe = text.rstrip("�")
-            if stop:
-                safe = safe[: len(safe) - _partial_suffix_len(safe, stop)]
-            if len(safe) > emitted_len:
-                emitted_len = len(safe)
+            if job.stop:
+                safe = safe[: len(safe) - _partial_suffix_len(safe, job.stop)]
+            if len(safe) > state.emitted_len:
+                state.emitted_len = len(safe)
                 job.emit("text", safe)
-
-        t_end = time.perf_counter()
-        n_out = len(seq.completion_token_ids)
+            return False
+        self._abort(seq)
+        ended = time.perf_counter()
+        n_out = seq.num_completion_tokens
         stats = {
             "prompt_tokens": len(job.prompt_ids),
             "completion_tokens": n_out,
-            "queue_s": t_start - job.enqueued_at,
-            "ttft_s": (t_first or t_end) - t_start,
-            "total_s": t_end - t_start,
-            "decode_tps": (n_out - 1) / (t_end - t_first) if t_first and n_out > 1 else 0.0,
+            "queue_s": state.started_at - job.enqueued_at,
+            "ttft_s": state.first_at - state.started_at,
+            "total_s": ended - state.started_at,
+            "decode_tps": (n_out - 1) / (ended - state.first_at) if n_out > 1 else 0.0,
         }
         logger.info(
             "done: prompt=%d completion=%d queue=%.2fs ttft=%.2fs total=%.2fs decode=%.1f tok/s finish=%s",
@@ -260,6 +237,7 @@ class EngineWorker:
             stats["ttft_s"],
             stats["total_s"],
             stats["decode_tps"],
-            finish_reason,
+            reason,
         )
-        job.emit("done", text, finish_reason, stats)
+        job.emit("done", text, reason, stats)
+        return True
