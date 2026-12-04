@@ -24,9 +24,10 @@ from parity import BLOCK_SIZE, MAX_MODEL_LEN, build_cases
 
 
 def matrix_digest(weight):
-    return hashlib.sha256(
-        weight.detach().contiguous().view(torch.uint8).cpu().numpy().tobytes()
-    ).hexdigest()
+    # Rounding small negatives gives -0.0 in the dense reference, but integer codes
+    # can only give +0.0. Adding 0.0 makes these equal values hash the same.
+    weight = weight.detach().cpu().contiguous() + 0.0
+    return hashlib.sha256(weight.view(torch.uint8).numpy().tobytes()).hexdigest()
 
 
 def engine_signatures(model, dtype):
