@@ -384,6 +384,50 @@ class StrictLoading(unittest.TestCase):
                 load_model(create_model(config), directory)
 
 
+    def test_hub_cache_symlinked_shards_load(self):
+        # A hub-cache snapshot holds symlinks into a sibling blobs directory.
+        with tempfile.TemporaryDirectory() as directory:
+            blobs, snapshot = Path(directory, "blobs"), Path(directory, "snapshot")
+            blobs.mkdir()
+            snapshot.mkdir()
+            config, weights = self.checkpoint(blobs)
+            (blobs / "model.safetensors").unlink()
+            weight_map = {}
+            for i, (name, weight) in enumerate(weights.items()):
+                shard = f"model-{i}.safetensors"
+                save_file({name: weight}, str(blobs / f"blob{i}"))
+                (snapshot / shard).symlink_to(blobs / f"blob{i}")
+                weight_map[name] = shard
+            index = snapshot / "model.safetensors.index.json"
+            index.write_text(json.dumps({"weight_map": weight_map}))
+            model = create_model(config)
+            load_model(model, snapshot)
+            torch.testing.assert_close(
+                model.model.embed_tokens.weight, weights["model.embed_tokens.weight"]
+            )
+            for outside in ("../blobs/blob0", str(blobs / "blob0"), ".."):
+                with self.subTest(outside=outside):
+                    index.write_text(
+                        json.dumps({"weight_map": dict.fromkeys(weight_map, outside)})
+                    )
+                    with self.assertRaisesRegex(ValueError, "inside the checkpoint"):
+                        load_model(create_model(config), snapshot)
+
+    def test_only_the_legacy_inv_freq_buffer_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, weights = self.checkpoint(directory)
+            file = str(Path(directory) / "model.safetensors")
+            buffer = torch.ones(4)
+            legacy = "model.layers.0.self_attn.rotary_emb.inv_freq"
+            save_file({**weights, legacy: buffer}, file)
+            load_model(create_model(config), directory)
+            for name in (legacy + "_extra", "model.rotary_emb.inv_freq"):
+                with self.subTest(name=name):
+                    save_file({**weights, name: buffer}, file)
+                    with self.assertRaisesRegex(ValueError, "Unexpected"):
+                        load_model(create_model(config), directory)
+
+
 class StartupRestoration(unittest.TestCase):
     def test_bad_architecture_and_missing_weights_restore_torch_defaults(self):
         from dvllm.engine.run_model import RunModel

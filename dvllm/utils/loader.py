@@ -2,12 +2,16 @@
 
 import json
 import logging
+import re
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
+
+# Older Llama checkpoints save this buffer; the model derives it from the config.
+LEGACY_INV_FREQ = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
 
 
 def default_weight_loader(param, loaded_weight, shard_id=None):
@@ -27,11 +31,14 @@ def _checkpoint_files(path):
     weight_map = None
     if index.exists():
         weight_map = json.loads(index.read_text())["weight_map"]
-        files = [root / name for name in sorted(set(weight_map.values()))]
-        if any(file.resolve().parent != root for file in files):
+        names = sorted(set(weight_map.values()))
+        # Check the names, not the resolved paths: the shards of a Hugging Face
+        # hub-cache snapshot are symlinks to files outside the snapshot.
+        if any(name == ".." or Path(name).name != name for name in names):
             raise ValueError(
                 "Safetensors index must reference files inside the checkpoint directory"
             )
+        files = [root / name for name in names]
     else:
         files = sorted(root.glob("*.safetensors"))
     if not files:
@@ -117,6 +124,8 @@ def load_model(model: torch.nn.Module, path: str, device: torch.device | None = 
                     raise ValueError(
                         f"Safetensors index disagrees with shard for {name}"
                     )
+                if LEGACY_INV_FREQ.fullmatch(name):
+                    continue
                 if name not in targets:
                     raise ValueError(f"Unexpected checkpoint tensor: {name}")
                 param, part, key = targets[name]
