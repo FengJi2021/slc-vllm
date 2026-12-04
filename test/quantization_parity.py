@@ -87,6 +87,7 @@ def hf_generate(model, cases, max_tokens):
             attention_mask=torch.ones_like(ids),
             max_new_tokens=max_tokens,
             do_sample=False,
+            repetition_penalty=1.0,  # plain argmax, as in parity.py
             pad_token_id=model.config.eos_token_id,
         )
         outputs.append(result[0, ids.shape[1] :].tolist())

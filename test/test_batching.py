@@ -306,6 +306,7 @@ class Initialization(unittest.TestCase):
             device_type="cpu",
             hf_config=SimpleNamespace(torch_dtype=torch.float32),
             model="unused",
+            weight_bits=0,
         )
         try:
             torch.set_default_dtype(torch.float64)

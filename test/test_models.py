@@ -402,6 +402,7 @@ class StartupRestoration(unittest.TestCase):
                     tensor_parallel_size=1,
                     device_type="cpu",
                     model=directory,
+                    weight_bits=0,
                 )
                 with self.assertRaises(ValueError):
                     RunModel(config, 0, None)
