@@ -8,7 +8,7 @@ with their tokenizer files, and `tensor_parallel_size=1`.
 | --- | --- | --- | --- |
 | Qwen3 dense | `qwen3` | Existing Q/K norm and fused QKV path, with config-sized heads and RMS epsilon | Published 0.6B and 1.7B checkpoints passed CPU and MPS greedy parity against HF CPU. The 4B config passed a parameter shape check. |
 | Qwen2 / Qwen2.5 dense | `qwen2` | Biased Q/K/V, unbiased output projection, tied/untied heads | Published Qwen2.5-0.5B-Instruct passed same-device CPU and MPS greedy parity. The MPS comparison against HF CPU has one failing case. |
-| Llama, including Llama 3.2 text | `llama` | Standard, linear and Llama3 scaled RoPE, with tied/untied heads | Locally generated tiny HF weights passed float32 logit parity on CPU and MPS. Published weights remain unverified. |
+| Llama, including Llama 3.2 text | `llama` | Standard, linear and Llama3 scaled RoPE, with tied/untied heads | Published SmolLM2-360M-Instruct (`model_type: llama`) passed CPU and MPS greedy parity against HF CPU. Meta's gated Llama weights, and scaled RoPE on published weights, have not been run. |
 | Gemma3 text, including 1B (**experimental**) | `gemma3_text` | Offset RMSNorm, embedding scaling, extra residual norms, global/local RoPE, sliding windows, final logit softcap | Locally generated tiny HF weights passed float32 logit parity on CPU and MPS. Published weights are gated by Google's license and have not been run, so the real tokenizer, chat template and bf16 output are unverified. |
 
 Qwen3.5/hybrid, Qwen3-Next, MoE, multimodal `gemma3`, quantized checkpoint
@@ -69,14 +69,20 @@ prompt order.
 | --- | --- | --- | --- | --- |
 | Qwen3-0.6B | CPU / CPU and MPS / CPU | bf16 | 10/10, 32/32, 27/32, 32/32, 32/32 | Pass on both |
 | Qwen3-1.7B | CPU / CPU and MPS / CPU | bf16 | 8/8, 32/32, 29/29, 32/32, 32/32 | Pass on both |
+| SmolLM2-360M-Instruct | CPU / CPU, MPS / CPU and MPS / MPS | bf16 | 8/8, 32/32, 28/28, 32/32, 32/32 | Pass on all |
 | Qwen2.5-0.5B-Instruct | CPU / CPU and MPS / MPS | bf16 | 8/8, 32/32, 32/32, 32/32, 32/32 | Pass on both |
 | Qwen2.5-0.5B-Instruct | MPS / CPU | bf16 | 8/8, 32/32, 5/32, 32/32, 32/32 | Fails the KV-cache explanation prompt |
 | Qwen2.5-0.5B-Instruct | MPS / CPU | float32 | 8/8, 32/32, 32/32, 32/32, 32/32 | Pass with a diagnostic dtype override |
 
-These runs used a local harness with configurable reference device and dtype.
-The checked-in harness always uses an HF CPU reference, so it reports the
-Qwen2.5 bf16 failure on MPS. HF itself writes different text on CPU and MPS for
-that prompt; dvllm matches HF 32/32 when both run on the same device.
+`test/parity.py` uses an HF CPU reference by default, so it reports the Qwen2.5
+bf16 failure on MPS. HF itself writes different text on CPU and MPS for that
+prompt; dvllm matches HF 32/32 when both run on the same device:
+
+```shell
+uv run python test/parity.py --model ~/huggingface/Qwen2.5-0.5B-Instruct --device mps --reference-device mps
+```
+
+The float32 row used a local dtype override that the script doesn't have.
 
 ## Memory and model size
 
@@ -87,6 +93,6 @@ activations and temporary buffers. Float32 doubles weight storage. Full HF
 parity may keep both the engine and reference resident and needs more memory
 than serving one model. Gemma3's large vocabulary also makes output projection
 and embeddings substantial even at 1B. The 1.7B parity runs fit on the test
-machine. Peak device memory was unmeasured, and 4B and published Gemma/Llama
+machine. Peak device memory was unmeasured, and 4B and published Gemma
 weights were untested. Strict tensor-at-a-time loading avoids retaining a
 second full CPU checkpoint dictionary. Parameter and KV storage still apply.
