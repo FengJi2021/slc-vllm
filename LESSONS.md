@@ -35,6 +35,10 @@ else into its output.**
   history tokens can return garbage. Nearby code decides whether it shows: an
   unrelated change to the norms and rotary layers made a 1,047-token prompt
   fail every time. Parity stopped at 773 tokens and passed.
+- To reproduce on an M4: check out e1e2c88 (before the fix), set
+  `TORCH_COMPILE_DISABLE=1`, and greedily decode a 1,011-token item list that
+  ends "Repeat the first three items." on MPS. The text turns to garbage as
+  the history reaches 1,024 tokens. With compiled layers it stays correct.
 - Call `sdpa` in `dvllm/layers/attention.py`, which avoids that kernel, not
   `F.scaled_dot_product_attention`.
 - Seen 1× (2026-12-04).
@@ -62,10 +66,10 @@ else into its output.**
 **A path that runs one sequence correctly isn't correct for a batch until a
 batch is tested.**
 - Multi-sequence prefill samples only the last position of the flattened
-  batch; the built-in `Sampler` applies one temperature to the whole batch;
-  the non-CUDA prefill attention ignores prefix-cached blocks
-  (`dvllm/server/worker.py` docstring). The server serializes requests to
-  stay correct.
+  batch; the built-in `Sampler` applies one temperature to the whole batch
+  (`dvllm/server/worker.py` docstring). Until PR #5, non-CUDA prefill also
+  ignored prefix-cached blocks. The server serializes requests to stay
+  correct.
 - Test batch sizes 1 and >1, with different prompt lengths and sampling
   settings per sequence, and a shared prefix.
 - Seen 1×.
