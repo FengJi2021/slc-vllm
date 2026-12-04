@@ -85,3 +85,22 @@ Quantized checkpoint acceptance must compare against HF with the **same
 independently quantized and dequantized weights**, and separately report drift
 from the original model. A short generation or tiny layer check alone does not
 establish checkpoint accuracy or general architecture support.
+
+## Measured results
+
+Qwen3-0.6B (bf16) on an Apple M4 with 16 GB, torch 2.9.1, group size 64, a
+128-token prompt and 64 generated tokens, averaged over three warm trials
+(2026-12-04):
+
+| Weights | Resident weights | MPS decode | CPU decode |
+| --- | --- | --- | --- |
+| Unquantized | 1213 MB | 26.8 tok/s | 18.8 tok/s |
+| int8 | 800 MB | 6.8 tok/s | 6.7 tok/s |
+| int4 | 580 MB | 4.4 tok/s | 3.3 tok/s |
+
+`test/quantization_parity.py` passes for int8 on CPU and MPS. **int4 fails one
+of the five prompts on both devices**, at the first token of the 250-token
+prompt. In float32 the engine and the quantized HF model agree on all 32
+tokens there; in bf16 the top two candidates are within 0.25 of each other.
+int4 also changes answers: only two of the five prompts still match the
+original model.
