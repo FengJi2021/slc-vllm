@@ -80,18 +80,21 @@ def build_cases(tokenizer):
     return cases
 
 
-def reference(model_dir, prompt_ids, max_tokens, dtype):
-    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dtype)
+def reference(model_dir, prompt_ids, max_tokens, dtype, device="cpu"):
+    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dtype).to(device)
     model.eval()
     out = []
     with torch.inference_mode():
         for ids in prompt_ids:
-            x = torch.tensor([ids])
+            x = torch.tensor([ids], device=device)
             y = model.generate(
                 x,
                 attention_mask=torch.ones_like(x),
                 max_new_tokens=max_tokens,
                 do_sample=False,
+                # Qwen2.5's generation_config sets 1.1, which HF applies even
+                # when greedy; the reference must be plain argmax.
+                repetition_penalty=1.0,
                 pad_token_id=model.config.eos_token_id,
             )
             out.append(y[0, len(ids):].tolist())
@@ -124,6 +127,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="~/huggingface/Qwen3-0.6B")
     ap.add_argument("--device", default="cpu", choices=["cpu", "mps", "cuda"])
+    ap.add_argument("--reference-device", default="cpu", choices=["cpu", "mps", "cuda"],
+                    help="device for HF transformers; bf16 output can differ by device")
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--min-match", type=int, default=16,
                     help="tokens that must match the reference exactly")
@@ -141,7 +146,7 @@ def main():
     prompt_ids = [c.prompt_ids for c in cases]
     got, llm = dvllm_greedy(model_dir, prompt_ids, args.max_tokens, args.device)
     dtype = llm.model_runner.model.lm_head.weight.dtype
-    want = reference(model_dir, prompt_ids, args.max_tokens, dtype)
+    want = reference(model_dir, prompt_ids, args.max_tokens, dtype, args.reference_device)
 
     failed = False
     for case, g, w in zip(cases, got, want, strict=True):
@@ -157,7 +162,7 @@ def main():
         if not ok:
             print(f"    dvllm: {tok.decode(g)!r}")
             print(f"    ref:   {tok.decode(w)!r}")
-    print(f"dtype={dtype} device={args.device}")
+    print(f"dtype={dtype} device={args.device} reference_device={args.reference_device}")
     sys.exit(1 if failed else 0)
 
 

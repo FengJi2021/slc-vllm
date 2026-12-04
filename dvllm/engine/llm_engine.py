@@ -3,7 +3,7 @@ import atexit
 from dataclasses import fields
 from time import perf_counter
 from tqdm.auto import tqdm
-from transformers import AutoTokenizer
+from transformers import AutoTokenizer, GenerationConfig
 import torch.multiprocessing as mp
 
 from dvllm.config import Config
@@ -47,7 +47,20 @@ class LLMEngine:
         self.model_runner = RunModel(config, 0, self.events)
         logger.debug(f"!!!!!!event:{self.events}")
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
-        config.eos = self.tokenizer.eos_token_id
+        eos = getattr(config.hf_config, "eos_token_id", None)
+        try:
+            eos = (
+                GenerationConfig.from_pretrained(
+                    config.model, local_files_only=True
+                ).eos_token_id
+                or eos
+            )
+        except OSError:
+            pass
+        eos_ids = eos if isinstance(eos, list) else [eos]
+        config.eos = sorted(
+            {i for i in [*eos_ids, self.tokenizer.eos_token_id] if isinstance(i, int)}
+        )
         self.scheduler = Scheduler(config)
         logger.debug(f"scheduler:{self.scheduler}")
         # 支持诊断 dump_path
