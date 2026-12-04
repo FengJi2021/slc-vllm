@@ -6,10 +6,10 @@ item when it's done; its record is the PR and the benchmark row.
 
 ## Latency (MPS)
 
-1. **Vectorize the KV cache write.** MPS/CPU writes K/V one token at a time
-   in Python (`layers/attention.py`), so TTFT grows with prompt length
-   (~3.8 s for 1.5k tokens on an M4). Use `index_copy_` / scatter on
-   `slot_mapping`.
+1. **Stop copying the KV history every decode step.** MPS/CPU decode gathers
+   each sequence's full history and repeats its KV heads in every layer
+   (`layers/attention.py`), so decode slows as the context grows (26 tok/s at
+   128 prompt tokens, 13 at 1536, on an M4).
 2. **Cut per-step Python overhead in decode.** Profile one decode step
    (`prepare_decode`, context setup, sampler, `.tolist()` syncs) and remove
    host work and device syncs from the hot path.
@@ -19,12 +19,11 @@ item when it's done; its record is the PR and the benchmark row.
 
 ## Throughput
 
-4. **Correct batched serving.** Batched prefill samples every sequence;
-   per-sequence sampling params in the engine sampler; MPS/CPU attention
-   reads prefix-cached blocks. Then let the server batch concurrent requests
-   and keep the prefix cache across requests.
-5. **Continuous batching with mixed prefill/decode steps** and chunked
-   prefill, so a long prompt doesn't stall running decodes.
+4. **Run one batched decode instead of a loop.** MPS/CPU attention handles
+   each sequence separately, so four requests give about twice the tok/s of
+   one, not four times.
+5. **Turn batching on by default** in the server, once CUDA and a second model
+   family pass batched parity.
 
 ## Model coverage
 

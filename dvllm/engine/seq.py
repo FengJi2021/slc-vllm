@@ -26,7 +26,10 @@ class Sequence:
     block_size = 256
     counter = count()
 
-    def __init__(self, token_ids: list[int], sampling_params=SParams()):
+    def __init__(self, token_ids: list[int], sampling_params=None):
+        if not token_ids:
+            raise ValueError("a sequence needs at least one prompt token")
+        sampling_params = sampling_params or SParams()
         self.seq_id = next(Sequence.counter)
         self.status = SequenceStatus.WAITING
         self.token_ids = copy(token_ids)
@@ -34,6 +37,8 @@ class Sequence:
         self.num_tokens = len(self.token_ids)
         self.num_prompt_tokens = len(token_ids)
         self.num_cached_tokens = 0
+        self.num_scheduled_tokens = 0
+        self.sampling_params = copy(sampling_params)
         self.block_table = []
         self.temperature = sampling_params.temperature
         self.max_tokens = sampling_params.max_tokens
@@ -98,54 +103,5 @@ class Sequence:
         self.last_token = token_id
         self.num_tokens += 1
 
-    """
-    这里返回的元组包含：
-    num_tokens：序列总长度
-    num_prompt_tokens：提示 token 数量
-    num_cached_tokens：已缓存 token 数
-    block_table：block 缓存表
-    token 数据：
-    如果当前还没生成 completion token (num_completion_tokens == 0)，就存整个 token_ids 列表
-    如果已经生成了 completion token，只存最后一个 token (last_token)
-    优化点：一旦序列很长，只存最后一个 token 可以节省内存/存储空间，因为生成的 token 可能非常多，不需要全部序列都序列化。
-    """
-
-    def __getstate__(self):
-        return (
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.block_table,
-            self.token_ids if self.num_completion_tokens == 0 else self.last_token,
-        )
-
-    """
-    功能：
-    当你从序列化状态恢复对象时，Python 会调用 __setstate__
-    state[:-1] 恢复前四个属性
-    最后一个元素：
-        如果没有生成 completion token，就把 token_ids 恢复成完整列表
-        如果已经生成 completion token，只恢复 last_token`
-    """
-
-    def __setstate__(self, state):
-        (
-            self.num_tokens,
-            self.num_prompt_tokens,
-            self.num_cached_tokens,
-            self.block_table,
-        ) = state[:-1]
-        if self.num_completion_tokens == 0:
-            self.token_ids = state[-1]
-        else:
-            self.last_token = state[-1]
-
-    """
-    支持对象序列化/传输：可以用 pickle 存储或在多进程间传递 Sequence 对象
-    节省内存：
-        对于长序列，不必把所有生成 token 都存储，避免占用大量内存
-    兼顾完整性和效率：
-        对于还没生成 completion 的序列，必须完整保存 prompt token
-        对于已经生成的序列，只关心最后 token，用于继续生成或统计
-    让Sequence 对象可以高效地序列化和反序列化，同时对生成的长 token 序列做内存优化
-    """
+    # Full history is needed on TP ranks after preemption, when completion
+    # tokens must be prefetched again. Default pickling preserves all state.

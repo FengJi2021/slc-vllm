@@ -92,6 +92,9 @@ def reference(model_dir, prompt_ids, max_tokens, dtype):
                 attention_mask=torch.ones_like(x),
                 max_new_tokens=max_tokens,
                 do_sample=False,
+                # Qwen2.5's generation_config sets 1.1, which HF applies even
+                # when greedy; the reference must be plain argmax.
+                repetition_penalty=1.0,
                 pad_token_id=model.config.eos_token_id,
             )
             out.append(y[0, len(ids):].tolist())

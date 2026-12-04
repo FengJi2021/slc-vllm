@@ -7,6 +7,8 @@ from transformers import AutoConfig
 class Config:
     model: str
     max_num_batched_tokens: int = 16384
+    prefill_chunk_size: int = 0
+    enable_prefix_cache: bool = False
     max_num_seqs: int = 512
     max_model_len: int = 4096
     gpu_memory_utilization: float = 0.9
@@ -35,4 +37,6 @@ class Config:
             self.max_num_seqs = min(self.max_num_seqs, 16)  # 大幅减小
             self.max_model_len = min(self.max_model_len, 2048)  # 限制上下文长度
 
-        assert self.max_num_batched_tokens >= self.max_model_len
+        assert self.max_num_batched_tokens >= 1
+        assert self.max_num_seqs >= 1
+        assert self.prefill_chunk_size >= 0

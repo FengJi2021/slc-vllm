@@ -19,22 +19,37 @@ are documented in the [README](../../README.md#run-the-openai-compatible-server)
   Streaming is SSE in OpenAI chunk format ending with `data: [DONE]`.
   Optional bearer auth (`--api-key` / `SLC_API_KEY`).
 - **[worker.py](../../dvllm/server/worker.py)** (`EngineWorker`) owns the
-  engine on one thread and runs one `Job` at a time from a FIFO queue.
-  Each `engine.step()` yields one token; the worker decodes, checks stop
+  engine on one thread and continuously admits `Job`s from a bounded FIFO queue.
+  A completed prefill or decode yields one token per selected request;
+  incomplete chunks yield none. Each request owns its sampling and stream
+  state. The worker decodes, checks stop
   tokens and stop strings, holds back partial UTF-8 and stop-string
   prefixes, and emits `text` / `done` / `error` events to the request's
   asyncio queue. A disconnected client sets `cancelled`, and the sequence is
   aborted and its blocks freed.
 
-## Why one sequence at a time
+## Bounded continuous batching
 
-The engine's batched path isn't correct for serving yet (see the module
-docstring of `worker.py` and [LESSONS.md](../../LESSONS.md#batching)).
-Concurrent requests queue rather than fail, so throughput doesn't grow with
-concurrency. Lifting this is the top throughput item in the
-[roadmap](../roadmap.md); it needs batched prefill that samples every
-sequence, per-sequence sampling params, and prefix-cache-aware MPS
-attention, each proven by parity at batch size > 1.
+`--max-active-requests` defaults to 1. Values above 1 opt into batching;
+requests arriving during generation are admitted between engine steps,
+subject to the resident limit and available KV pages. Each selected request
+has independent greedy/temperature/top-p/top-k/penalty settings.
+`--prefill-chunk-size` defaults to 0 (whole prompts); a positive value bounds
+prefill work between decode batches. `--enable-prefix-cache` reuses
+computed 256-token blocks and defaults off. Greedy output can differ from a
+request served alone where bf16 leaves two tokens nearly tied.
+
+`--max-queued-requests` defaults to 128. A full queue returns HTTP 503 with
+`server_overloaded`. The CLI sizes the default CPU/MPS cache for the active
+request limit; `--kv-blocks` can impose a smaller shared cache. The engine
+may preempt and recompute a request under page pressure.
+
+Cancellation releases only that request's pages. A failed batched forward
+fails all resident jobs, releases their pages and clears reusable prefix
+hashes, then continues serving queued jobs. Shutdown releases residents and
+reports errors to queued requests. EOS ids come from the tokenizer and model
+generation configuration, including models with multiple stop ids; unknown
+Qwen-specific token aliases are not used as stop tokens for other models.
 
 ## Metrics
 
@@ -44,3 +59,7 @@ Each request logs `queue`, `ttft`, `total` and decode tok/s at `info`.
 
 Start the server, then `test/server_smoke.py` (non-stream, stream with TTFT,
 stop string, unknown fields, thinking, tools, concurrency, `/health`).
+
+`test/test_batching.py` deterministically covers continuous admission,
+independent stop strings, cancellation, queue bounds and recovery after a
+batch error. Real HTTP/model smoke remains a separate required check.

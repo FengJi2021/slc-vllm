@@ -1,3 +1,5 @@
+import inspect
+
 import torch
 from torch import nn
 import torch.nn.functional as F
@@ -70,6 +72,22 @@ else:
         raise RuntimeError("triton not available")
 
 
+def sdpa(q, k, v, scale, mask=None, is_causal=False):
+    """Scaled dot-product attention over [batch, heads, length, head_dim]."""
+    rows = q.shape[2]
+    if q.device.type == "mps" and rows <= 8 and k.shape[2] >= 1024:
+        # With torch 2.9, Metal attention for a few queries over a long history
+        # can produce garbage. More than 8 query rows avoids that kernel, so
+        # repeat the queries and drop the copies.
+        copies = 8 // rows + 1
+        q = q.repeat(1, 1, copies, 1)
+        mask = mask.repeat(copies, 1) if mask is not None else None
+    out = F.scaled_dot_product_attention(
+        q, k, v, attn_mask=mask, is_causal=is_causal, scale=scale
+    )
+    return out[:, :, :rows]
+
+
 class Attention(nn.Module):
     def __init__(self, num_heads, head_dim, scale, num_kv_heads):
         super().__init__()
@@ -79,117 +97,118 @@ class Attention(nn.Module):
         self.num_kv_heads = num_kv_heads
         self.k_cache = self.v_cache = torch.tensor([])
 
+    def _gather_cache(self, k_cache, v_cache, block_table, length):
+        block_size = k_cache.size(1)
+        num_blocks = (length + block_size - 1) // block_size
+        blocks = block_table[:num_blocks].long()
+        shape = (-1, self.num_kv_heads, self.head_dim)
+        return (
+            k_cache[blocks].reshape(shape)[:length],
+            v_cache[blocks].reshape(shape)[:length],
+        )
+
     def _fallback_prefill_attention(
         self, q, k, v, context, chunk_size: int | None = None
     ):
-        # q: [N, num_heads, D], k/v: [N, num_kv_heads, D] (tokens of all seqs concatenated)
-        # Run causal SDPA per-sequence using cu_seqlens_q so tokens of different
-        # sequences never attend to each other.
-        N, H, D = q.shape
-        kv_heads = k.shape[1]
-        cu = context.cu_seqlens_q
-        if cu is None:
-            # single sequence covering all tokens
-            cu = torch.tensor([0, N], device=q.device, dtype=torch.int32)
-
+        # cu_k counts full histories; cu_q counts only this step's suffixes.
+        cu_q = context.host_values("cu_seqlens_q")
+        if cu_q is None:
+            cu_q = (0, q.shape[0])
+        cu_k = context.host_values("cu_seqlens_k")
+        if cu_k is None:
+            cu_k = cu_q
         outs = []
-        for s in range(len(cu) - 1):
-            start = int(cu[s].item())
-            end = int(cu[s + 1].item())
+        for s, (start, end) in enumerate(zip(cu_q, cu_q[1:])):
             if end <= start:
                 continue
-            # [1, heads, L, D]
-            q_s = q[start:end].permute(1, 0, 2).unsqueeze(0)
-            k_s = k[start:end].permute(1, 0, 2).unsqueeze(0)
-            v_s = v[start:end].permute(1, 0, 2).unsqueeze(0)
-            if chunk_size is not None and end - start > chunk_size:
-                out = self._fallback_chunked_prefill_sequence(q_s, k_s, v_s, chunk_size)
+            kv_len = cu_k[s + 1] - cu_k[s]
+            offset = kv_len - (end - start)
+            if offset < 0:
+                raise ValueError("Prefill KV length must cover every query token")
+            if offset:
+                if context.block_tables is None or not self.k_cache.numel():
+                    raise ValueError(
+                        "Cached prefill requires block tables and KV cache"
+                    )
+                k_s, v_s = self._gather_cache(
+                    self.k_cache, self.v_cache, context.block_tables[s], kv_len
+                )
             else:
-                if H != kv_heads:
-                    factor = H // kv_heads
-                    k_s = k_s.repeat_interleave(factor, dim=1)
-                    v_s = v_s.repeat_interleave(factor, dim=1)
-                out = F.scaled_dot_product_attention(
-                    q_s, k_s, v_s, attn_mask=None, is_causal=True, scale=self.scale
-                )  # [1, heads, L, D]
-            outs.append(out.squeeze(0).permute(1, 0, 2))  # [L, heads, D]
-        return torch.cat(outs, dim=0)  # [N, num_heads, D]
+                # Warmup has no cache. Fresh prefill also avoids an unnecessary
+                # gather even when input preparation supplies block tables.
+                k_s, v_s = k[start:end], v[start:end]
+            q_s = q[start:end].permute(1, 0, 2).unsqueeze(0)
+            k_s = k_s.permute(1, 0, 2).unsqueeze(0)
+            v_s = v_s.permute(1, 0, 2).unsqueeze(0)
+            out = self._fallback_chunked_prefill_sequence(
+                q_s, k_s, v_s, chunk_size or end - start, query_offset=offset
+            )
+            outs.append(out.squeeze(0).permute(1, 0, 2))
+        return torch.cat(outs, dim=0) if outs else torch.empty_like(q)
 
-    def _fallback_chunked_prefill_sequence(self, q, k, v, chunk_size: int):
-        """Compute one causal prefill sequence without materializing full attention."""
-        _, num_heads, seq_len, _ = q.shape
-        num_kv_heads = k.shape[1]
-        factor = num_heads // num_kv_heads
+    def _fallback_chunked_prefill_sequence(
+        self, q, k, v, chunk_size: int, query_offset: int = 0
+    ):
+        """Causal suffix attention, with positions relative to the full history."""
+        if chunk_size <= 0:
+            raise ValueError("chunk_size must be positive")
+        seq_len = q.shape[2]
+        factor = q.shape[1] // k.shape[1]
         out_chunks = []
-
         for start in range(0, seq_len, chunk_size):
             end = min(start + chunk_size, seq_len)
+            history_end = query_offset + end
             q_chunk = q[:, :, start:end, :]
-            k_chunk = k[:, :, :end, :]
-            v_chunk = v[:, :, :end, :]
-
+            k_chunk = k[:, :, :history_end, :]
+            v_chunk = v[:, :, :history_end, :]
             if factor > 1:
                 k_chunk = k_chunk.repeat_interleave(factor, dim=1)
                 v_chunk = v_chunk.repeat_interleave(factor, dim=1)
-
-            query_positions = torch.arange(start, end, device=q.device).unsqueeze(1)
-            key_positions = torch.arange(end, device=q.device).unsqueeze(0)
-            causal_mask = key_positions <= query_positions
+            # SDPA's unequal Q/K causal mask is upper-left aligned; cached
+            # suffix queries need their actual absolute position in history.
+            offset = query_offset + start
+            mask = None
+            if offset:
+                query_positions = torch.arange(
+                    offset, query_offset + end, device=q.device
+                ).unsqueeze(1)
+                key_positions = torch.arange(history_end, device=q.device).unsqueeze(0)
+                mask = key_positions <= query_positions
             out_chunks.append(
-                F.scaled_dot_product_attention(
-                    q_chunk,
-                    k_chunk,
-                    v_chunk,
-                    attn_mask=causal_mask,
-                    is_causal=False,
-                    scale=self.scale,
-                )
+                sdpa(q_chunk, k_chunk, v_chunk, self.scale, mask, mask is None)
             )
-
-        return torch.cat(out_chunks, dim=2)
+        return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=2)
 
     def _fallback_decode_attention(self, q, k_cache, v_cache, context):
-        # q: [N, num_heads, head_dim] (one new token per sequence)
-        # k_cache / v_cache: paged [num_blocks, block_size, num_kv_heads, head_dim]
-        # For each sequence we gather its full K/V history from the paged cache
-        # using block_tables + context_lens, then run causal SDPA.
-        N, H, D = q.shape
-        block_size = k_cache.size(1)
-        block_tables = context.block_tables  # [N, max_num_blocks]
-        context_lens = context.context_lens  # [N]
-
+        # Input preparation supplies host lengths, or legacy callers copy once
+        # per Context, avoiding per-sequence synchronization in every layer.
+        lengths = context.host_values("context_lens")
         outs = []
-        for i in range(N):
-            ctx_len = int(context_lens[i].item())
-            num_blocks = (ctx_len + block_size - 1) // block_size
-            blocks = block_tables[i, :num_blocks]  # [num_blocks]
-
-            # gather blocks: [num_blocks, block_size, num_kv_heads, head_dim]
-            k_blocks = k_cache[blocks]
-            v_blocks = v_cache[blocks]
-            kv_heads = k_blocks.size(2)
-            # flatten block/offset dims and trim padding to real context length
-            k_i = k_blocks.reshape(-1, kv_heads, D)[:ctx_len]  # [ctx_len, kv_heads, D]
-            v_i = v_blocks.reshape(-1, kv_heads, D)[:ctx_len]
-
-            # [1, num_heads, 1, D]
-            q_i = q[i].unsqueeze(0).unsqueeze(2)
-            # [1, kv_heads, ctx_len, D]
+        for i, length in enumerate(lengths):
+            k_i, v_i = self._gather_cache(
+                k_cache, v_cache, context.block_tables[i], length
+            )
             k_i = k_i.permute(1, 0, 2).unsqueeze(0)
             v_i = v_i.permute(1, 0, 2).unsqueeze(0)
-
-            # GQA: repeat kv heads to match query heads
-            if H != kv_heads:
-                factor = H // kv_heads
+            if self.num_heads != self.num_kv_heads:
+                factor = self.num_heads // self.num_kv_heads
                 k_i = k_i.repeat_interleave(factor, dim=1)
                 v_i = v_i.repeat_interleave(factor, dim=1)
+            out = sdpa(q[i].unsqueeze(0).unsqueeze(2), k_i, v_i, self.scale)
+            outs.append(out.reshape(self.num_heads, self.head_dim))
+        return torch.stack(outs, dim=0)
 
-            out = F.scaled_dot_product_attention(
-                q_i, k_i, v_i, attn_mask=None, is_causal=False, scale=self.scale
-            )  # [1, num_heads, 1, D]
-            outs.append(out.reshape(H, D))
-
-        return torch.stack(outs, dim=0)  # [N, num_heads, head_dim]
+    def _store_kvcache(self, k, v, context):
+        runs = context.cache_write_runs()
+        rows = len(context.host_values("slot_mapping"))
+        if k.shape[0] != rows or v.shape[0] != rows:
+            raise ValueError("slot_mapping needs one entry per key and value row")
+        # Copy slices rather than index_copy_: on MPS index_copy_ rewrites the
+        # whole cache layer, so even a one-token decode write costs O(cache).
+        k_flat, v_flat = self.k_cache.flatten(0, 1), self.v_cache.flatten(0, 1)
+        for start, end, slot in runs:
+            k_flat[slot : slot + end - start].copy_(k[start:end])
+            v_flat[slot : slot + end - start].copy_(v[start:end])
 
     def forward(
         self,
@@ -205,31 +224,42 @@ class Attention(nn.Module):
             if HAS_TRITON and q.device.type == "cuda":
                 store_kvcache_triton(k, v, k_cache, v_cache, context.slot_mapping)
             else:
-                slots = context.slot_mapping.cpu().tolist()
-                for i, slot in enumerate(slots):
-                    if slot == -1:
-                        continue
-                    key_row = k[i].reshape(-1)
-                    val_row = v[i].reshape(-1)
-                    D = k.shape[1] * k.shape[2]
-                    k_cache.view(-1, D)[slot] = key_row.to(k_cache.device)
-                    v_cache.view(-1, D)[slot] = val_row.to(v_cache.device)
+                self._store_kvcache(k, v, context)
 
         use_flash = (q.device.type == "cuda") and HAS_FLASH_ATTN
 
         if context.is_prefill:
+            # Paged flash-prefill requires rank-4 cache K/V and a supported
+            # interface/page size. Older flash-attn versions safely use SDPA.
+            paged = context.block_tables is not None
+            if use_flash and paged:
+                try:
+                    supports_paged = (
+                        "block_table"
+                        in inspect.signature(flash_attn_varlen_func).parameters
+                    )
+                except (TypeError, ValueError):
+                    supports_paged = False
+                use_flash = (
+                    supports_paged
+                    and k_cache.numel() > 0
+                    and k_cache.size(1) % 256 == 0
+                )
             if use_flash:
+                kwargs = {}
+                if paged:
+                    kwargs["block_table"] = context.block_tables
                 return flash_attn_varlen_func(
                     q,
-                    k,
-                    v,
+                    k_cache if paged else k,
+                    v_cache if paged else v,
                     max_seqlen_q=context.max_seqlen_q,
                     cu_seqlens_q=context.cu_seqlens_q,
                     max_seqlen_k=context.max_seqlen_k,
                     cu_seqlens_k=context.cu_seqlens_k,
                     softmax_scale=self.scale,
                     causal=True,
-                    block_table=context.block_tables,
+                    **kwargs,
                 )
             else:
                 return self._fallback_prefill_attention(
