@@ -42,7 +42,11 @@ the normal loader still requires an ordinary local floating-point checkpoint.
 
 The engine loads the complete floating-point model first, then replaces eligible
 layers before warmup and KV-cache allocation. This reduces resident stored
-weights **after loading**. The loading peak is not reduced, and conversion needs
+weights **after loading** with the default group size on normal dense matrices.
+Scales and padding cost extra space: a group stores `group_size * bits / 8 + 4`
+bytes before row/final-byte padding, so very small groups can use more space
+than the original dtype. Embeddings and heads remain dense. The loading peak
+is not reduced, and conversion needs
 additional temporary memory. During every linear forward, the layer reconstructs
 one complete dense matrix in the activation dtype and calls ordinary `F.linear`.
 The matrix is not cached. Reconstruction creates temporary floating-point and
@@ -61,6 +65,9 @@ replaces eligible child modules in a loaded model and returns their count.
 uv run python -m unittest test.test_quantization -v
 # Run under the local exclusive GPU verification slot:
 SLC_TEST_MPS=1 uv run python -m unittest test.test_quantization -v
+# Real Qwen3 checkpoint; run both bits on CPU and MPS:
+uv run python test/quantization_parity.py --device cpu --bits 4
+uv run python test/quantization_parity.py --device mps --bits 8
 ```
 
 Tests independently unpack bytes, check reconstruction error against half a
@@ -70,6 +77,10 @@ dtype changes and opt-in tiny float32/bfloat16 MPS execution.
 
 Ordinary greedy parity continues to compare the unquantized engine with the
 original HF weights; its threshold must not be weakened for this feature.
+`test/quantization_parity.py` checks exact hashes of the reconstructed engine
+matrices against independently rounded HF matrices (including fused QKV splits),
+then checks all five ordinary prompts and reports original-HF prefix drift.
+This checkpoint harness currently covers Qwen3 only.
 Quantized checkpoint acceptance must compare against HF with the **same
 independently quantized and dequantized weights**, and separately report drift
 from the original model. A short generation or tiny layer check alone does not
