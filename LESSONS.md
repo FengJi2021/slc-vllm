@@ -30,6 +30,15 @@ else into its output.**
   [Debugging numerics](docs/subsystems/model-execution.md#debugging-numerics).
 - Seen 1× (2026-11-28).
 
+**On MPS, test prompts past 1,024 tokens.**
+- With torch 2.9, Metal attention for a single query over 1,024 or more
+  history tokens can return garbage. Nearby code decides whether it shows: an
+  unrelated change to the norms and rotary layers made a 1,047-token prompt
+  fail every time. Parity stopped at 773 tokens and passed.
+- Call `sdpa` in `dvllm/layers/attention.py`, which avoids that kernel, not
+  `F.scaled_dot_product_attention`.
+- Seen 1× (2026-12-04).
+
 ## Cache coverage
 
 **A paged-cache correctness gate must cross a block boundary.**
@@ -68,6 +77,16 @@ batch is tested.**
   now warms up with one sequence of at most 256 tokens
   (`RunModel.warmup_model`).
 - Seen 1×.
+
+## Performance
+
+**Profile a hot path at its real tensor sizes, then confirm end to end.**
+- PR #5 first replaced the per-token KV write with `index_copy_`. A toy-sized
+  microbenchmark showed 3.5x faster writes, but Qwen3-0.6B decoded 2-5x
+  slower: on MPS `index_copy_` rewrites the whole cache layer on each call.
+- `test/profile_attention.py` now uses the real cache shape and dtype;
+  `test/benchmark_latency.py` measures the full engine.
+- Seen 1× (2026-12-03).
 
 ## Code paths nobody runs
 

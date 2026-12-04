@@ -25,6 +25,16 @@ the KV cache, and on CUDA without `enforce_eager` captures CUDA graphs.
 With `tensor_parallel_size > 1`, rank 0 sends each call to the other ranks
 over shared memory (`write_shm` / `loop`).
 
+`Context` may also receive the original host tuples as `cu_seqlens_q_host`,
+`cu_seqlens_k_host`, `context_lens_host`, `slot_mapping_host` and
+`block_tables_host`. Input
+preparation should supply these before converting its lists to device tensors.
+Fallback attention otherwise copies each needed metadata tensor once per
+context, then shares the host values and cache-write runs across layers.
+Metadata and its tensors are immutable within a step; create a new context
+when lengths or mappings change. CUDA flash/Triton paths keep using device
+metadata, including graph capture.
+
 ## Model
 
 The active model is `Qwen3ForCausalLM_V2` in
@@ -41,15 +51,48 @@ single request with that config does not reach the default threshold.
 | Device | Prefill | Decode | KV write |
 | --- | --- | --- | --- |
 | CUDA + flash-attn | `flash_attn_varlen_func` | `flash_attn_with_kvcache` | Triton `store_kvcache` |
-| MPS / CPU | `F.scaled_dot_product_attention`, chunked for long prompts | SDPA over the gathered cache | Python loop per token |
+| MPS / CPU | `F.scaled_dot_product_attention`, chunked for long prompts | SDPA over slices of the cache | Slice copy per contiguous slot run |
 
 These backends live in [layers/attention.py](../../dvllm/layers/attention.py).
 Without flash-attn, CUDA also uses the SDPA fallback; its KV write uses
 Triton when available. The model's `_sdpa`, `_debug_sdpa` and
 `_chunked_attention` helpers are outside the active forward path. A change
-to one device path is checked against the others. The per-token Python KV
-write is a candidate for MPS prefill optimization; quantify its cost with
-profiling before attributing latency to it.
+to one device path is checked against the others.
+
+Fallback writes flatten the cache's page/offset dimensions and copy one slice
+per contiguous run of slots. Don't replace this with `index_copy_`: on MPS it
+rewrites the whole cache layer, which made decode 2-5x slower on Qwen3-0.6B. `slot_mapping == -1` means padding and never writes a
+physical slot; nonnegative slots must be unique within the step. The cache
+layout is contiguous `[num_blocks, block_size, num_kv_heads, head_dim]`.
+
+Fallback decode reads each history as slices of neighbouring pages
+(`Context.history_runs`), because freed pages are reused in reverse order and
+a history is rarely one run. Query heads that share a KV head are passed to
+SDPA as extra query rows, so KV heads are never repeated. This works only for
+a single unmasked token; prefill still repeats them.
+
+For prefill, `cu_seqlens_q` counts fresh queries and `cu_seqlens_k` counts
+full histories through the current scheduled suffix. Their per-sequence
+length difference is the absolute query offset. When that difference is
+positive, attention gathers the full history through `block_tables`, including
+partial and noncontiguous pages, after writing fresh K/V. Each query chunk
+uses an offset causal mask against its allowed history; plain unequal-length
+`is_causal=True` SDPA would align queries to the beginning of the history.
+Sequences in a flattened batch never attend to one another. Fresh prefill
+uses projected K/V directly, including cache-free warmup.
+
+Paged CUDA flash-prefill receives rank-four cache K/V, rather than fresh
+projected rows. It is selected only when the installed varlen function
+exposes `block_table` and the page size is a multiple of 256; otherwise
+prefill uses SDPA. CPU interface mocks cover this dispatch, but CUDA kernel
+correctness still requires parity on CUDA hardware.
+
+`test/test_attention.py` compares tiny dense references with paged prefix,
+chunked prefill, decode and masked physical writes. Run with
+`DVLLM_TEST_DEVICE=mps` for local Metal checks. `test/profile_attention.py`
+compares warm cache-write and decode-attention timings with a named baseline
+commit, including metadata preparation once per simulated step. These
+microbenchmarks do not establish end-to-end throughput, TTFT or memory gains.
 
 ## Sampling
 
