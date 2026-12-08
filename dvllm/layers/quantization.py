@@ -66,8 +66,9 @@ class PackedLinear(nn.Module):
         validate_quantization(bits, group_size)
         if type(linear) is not nn.Linear:
             raise TypeError("only plain nn.Linear forward semantics are supported")
-        if not torch.isfinite(linear.weight).all():
-            raise ValueError("cannot quantize nonfinite weights")
+        weight = linear.weight.detach().float()
+        if not torch.isfinite(weight).all():
+            raise ValueError("cannot quantize weights that become nonfinite in float32")
         result = cls(
             linear.in_features,
             linear.out_features,
@@ -78,11 +79,14 @@ class PackedLinear(nn.Module):
             dtype=linear.weight.dtype,
         )
         padded = F.pad(
-            linear.weight.detach().float(),
+            weight,
             (0, result.groups * group_size - linear.in_features),
         ).reshape(linear.out_features, result.groups, group_size)
         qmax = 2 ** (bits - 1) - 1
         scales = padded.abs().amax(dim=-1) / qmax
+        # At the float32 limit, rounding a scale up can overflow reconstruction.
+        if not torch.isfinite(scales * qmax).all():
+            raise ValueError("cannot reconstruct weights finitely in float32")
         # All-zero groups use scale 1, so division stays finite and reconstructs 0.
         scales = torch.where(scales == 0, torch.ones_like(scales), scales)
         codes = (padded / scales.unsqueeze(-1)).round().clamp(-qmax, qmax)
@@ -144,7 +148,7 @@ def quantize_model(model: nn.Module, bits=8, group_size=64) -> int:
     parameters = [
         parameter
         for module in model.modules()
-        for parameter in module.parameters(recurse=False)
+        for _, parameter in module.named_parameters(recurse=False, remove_duplicate=False)
     ]
 
     def storage_key(parameter):

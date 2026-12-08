@@ -108,6 +108,19 @@ class QuantizationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "no eligible"):
             quantize_model(model)
 
+    def test_duplicate_weight_registration_on_one_module_is_excluded(self):
+        model = nn.Module()
+        model.shared = nn.Linear(3, 2)
+        model.shared.register_parameter("alias", model.shared.weight)
+        model.eligible = nn.Linear(3, 2)
+        weight = model.shared.weight
+        self.assertEqual(quantize_model(model), 1)
+        self.assertIsInstance(model.eligible, PackedLinear)
+        self.assertIs(model.shared.weight, weight)
+        self.assertIs(model.shared.alias, weight)
+        self.assertIn("shared.weight", model.state_dict())
+        self.assertIn("shared.alias", model.state_dict())
+
     def test_module_and_ancestor_aliases_preserved(self):
         model = nn.Module()
         model.nested = nn.Module()
@@ -181,6 +194,26 @@ class QuantizationTests(unittest.TestCase):
             ["--model", "/unused", "--weight-bits", "4", "--weight-group-size", "3"]
         )
         self.assertEqual((options.weight_bits, options.weight_group_size), (4, 3))
+
+    def test_float64_weights_must_remain_finite_in_float32(self):
+        linear = nn.Linear(3, 1, bias=False, dtype=torch.float64)
+        nn.init.constant_(linear.weight, 1e40)
+        self.assertTrue(torch.isfinite(linear.weight).all())
+        for bits in (4, 8):
+            with self.subTest(bits=bits):
+                with self.assertRaisesRegex(ValueError, "float32"):
+                    PackedLinear.from_linear(linear, bits, group_size=3)
+        nn.init.constant_(linear.weight, 1.0)
+        inputs = torch.ones(1, 3, dtype=torch.float64)
+        for bits in (4, 8):
+            packed = PackedLinear.from_linear(linear, bits, group_size=3)
+            torch.testing.assert_close(packed(inputs), linear(inputs))
+
+    def test_overflow_in_float32_reconstruction_is_rejected(self):
+        linear = nn.Linear(1, 1, bias=False, dtype=torch.float32)
+        nn.init.constant_(linear.weight, torch.finfo(torch.float32).max)
+        with self.assertRaisesRegex(ValueError, "reconstruct.*float32"):
+            PackedLinear.from_linear(linear, bits=8, group_size=1)
 
     def test_invalid_options_and_nonfinite(self):
         for bits, group in ((0, 64), (3, 64), (True, 64), (4, 0), (8, -1), (8, 1.5)):

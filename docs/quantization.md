@@ -31,7 +31,8 @@ divided by 7 (int4) or 127 (int8). Codes are rounded to the nearest integer;
 all-zero groups use scale 1. Int8 codes occupy one signed byte each. Int4 codes
 are offset by 8 and packed with the earlier value in the low nibble; an odd final
 value is followed by a zero-code padding nibble. Scales are float32 initially.
-Biases keep their loaded dtype and values.
+Packing rejects weights that become nonfinite when narrowed to float32 or
+when reconstructed in float32. Biases keep their loaded dtype and values.
 
 Integer codes, scales and optional bias are registered buffers. Moving a module
 moves these buffers; changing its floating dtype preserves integer codes and
@@ -54,10 +55,12 @@ integer tensors, increases work and can make generation slower. No latency or
 throughput improvement is claimed.
 
 Embeddings, `lm_head`, custom linear subclasses, and any linear weight sharing
-storage with another registered parameter are excluded. This preserves tied
-embedding/head semantics and avoids dropping tensor-parallel reductions. For a
-tiny standalone layer, use `PackedLinear.from_linear` directly; `quantize_model`
-replaces eligible child modules in a loaded model and returns their count.
+storage with another parameter registration are excluded, including duplicate
+registrations on the same module. Aliases of the module itself are preserved.
+This preserves tied embedding/head semantics and avoids dropping tensor-parallel
+reductions. For a tiny standalone layer, use `PackedLinear.from_linear` directly;
+`quantize_model` replaces eligible child modules in a loaded model and returns
+their count.
 
 ## Verification
 
