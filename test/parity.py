@@ -12,6 +12,7 @@ Set SLC_ENGINE_ROOT to check the engine in another checkout. Exit status: 0
 passed, 1 failed, 2 the engine lacks the requested feature.
 """
 import argparse
+import importlib.util
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -22,10 +23,17 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 
 # Import the harness's own tools before the engine checkout joins the path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from tools.verification import (Unsupported, close_engine, metadata, native_prompt,
+from tools.verification import (Unsupported, close_engine, engine_root, metadata, native_prompt,
                                 release_memory, verification_lock, write_evidence)
-if os.environ.get("SLC_ENGINE_ROOT"):
-    sys.path.insert(0, os.environ["SLC_ENGINE_ROOT"])
+
+# Python can fall through to the harness or an installed engine if the
+# requested checkout has no package. Reject that before importing any engine.
+ENGINE_ROOT = engine_root()
+sys.path.insert(0, str(ENGINE_ROOT))
+engine_spec = importlib.util.find_spec("dvllm")
+if not (engine_spec and engine_spec.origin and
+        Path(engine_spec.origin).resolve().is_relative_to(ENGINE_ROOT / "dvllm")):
+    raise SystemExit(f"dvllm does not resolve inside the selected engine checkout: {ENGINE_ROOT}")
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
@@ -200,8 +208,10 @@ def compare_case(case, got, want, min_match=None):
     Other prompts default to 16: in bf16 the top two candidates can be one
     rounding step apart, and then either choice is correct.
     """
-    if min_match is None:
-        min_match = len(want) if case.recall else 16
+    if case.recall:
+        min_match = len(want)
+    elif min_match is None:
+        min_match = 16
     matching = next((i for i, (a, b) in enumerate(zip(got, want)) if a != b), min(len(got), len(want)))
     covered = min(len(got), len(want)) >= case.min_generated
     same = matching >= max(case.min_generated, min(min_match, len(want)))
@@ -212,10 +222,25 @@ def compare_case(case, got, want, min_match=None):
 
 
 def compare_logits(got, want, atol, rtol):
+    if got.shape != want.shape or not got.numel():
+        return {"passed": False, "error": "empty or mismatched logit shapes"}
     if not (torch.isfinite(got).all() and torch.isfinite(want).all()):
         return {"passed": False, "finite": False}
     return {"passed": torch.allclose(got, want, atol=atol, rtol=rtol), "finite": True,
             "max_absolute_error": (got - want).abs().max().item()}
+
+
+def compare_logit_steps(got, want, steps, atol, rtol):
+    if not steps or min(len(got), len(want)) < steps:
+        return {"passed": False, "expected_steps": steps, "engine_steps": len(got),
+                "reference_steps": len(want), "error": "missing comparable logits"}
+    rows = [compare_logits(got[i], want[i], atol, rtol) for i in range(steps)]
+    return {"passed": all(row["passed"] for row in rows), "expected_steps": steps, "steps": rows}
+
+
+def case_logits(result, index):
+    cases = result.get("logits", [])
+    return cases[index] if index < len(cases) else []
 
 
 def check(args):
@@ -236,21 +261,24 @@ def check(args):
     for run, outputs in got["runs"].items():
         for i, (case, g, w) in enumerate(zip(cases, outputs, want["tokens"], strict=True)):
             row = dict(compare_case(case, g, w, args.min_match), run=run)
-            if case.recall and case.recall not in tok.decode(w):
+            if case.recall and (case.recall not in tok.decode(w) or case.recall not in tok.decode(g)):
                 # Without the recalled item, a corrupt first block could pass.
                 row.update(coverage=False, passed=False)
             if args.logits:
-                # Later steps follow different histories once a token differs.
-                steps = row["matching_tokens"] + 1
-                row["logits"] = [compare_logits(a, b, args.logit_atol, args.logit_rtol)
-                                 for a, b in zip(got["logits"][i][:steps], want["logits"][i][:steps])]
-                row["passed"] &= all(step["passed"] for step in row["logits"])
+                # Include the first divergent choice, but no steps after it.
+                # Identical completions have no extra step after EOS.
+                steps = min(len(g), len(w), row["matching_tokens"] + 1)
+                row["logits"] = compare_logit_steps(case_logits(got, i), case_logits(want, i),
+                                                    steps, args.logit_atol, args.logit_rtol)
+                row["passed"] &= row["logits"]["passed"]
+                if "error" in row["logits"]:
+                    print(f"    logit coverage: {row['logits']}")
             rows.append(row)
             print(f"[{'ok' if row['passed'] else 'FAIL'}] {run}: {row['matching_tokens']}/{len(w)} tokens match "
                   f"prompt={len(case.prompt_ids)}  {case.name!r}")
             if not row["coverage"]:
                 print("    generation ended before the required cache-boundary coverage,"
-                      " or the reference did not recall the first block")
+                      " or a completion did not recall the first block")
             if not row["passed"]:
                 print(f"    dvllm: {tok.decode(g)!r}\n    ref:   {tok.decode(w)!r}")
     print(f"dtype={got['dtype']} device={args.device}")
@@ -265,7 +293,7 @@ def main():
     ap.add_argument("--reference-device", default="cpu", choices=["cpu", "mps", "cuda"])
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--min-match", type=int, default=None,
-                    help="tokens that must match (default: 16, or all for inventory recall)")
+                    help="tokens that must match on ordinary prompts (default: 16); recall always needs all")
     ap.add_argument("--mode", choices=["serial", "batch", "prefix"], default="serial")
     ap.add_argument("--prefill-chunk-size", type=int, default=0)
     ap.add_argument("--logits", action="store_true", help="also compare logits (serial mode only)")

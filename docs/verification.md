@@ -6,8 +6,7 @@ a Mac. A result covers only the model, device and mode that ran.
 | Question | Command |
 | --- | --- |
 | Is the output correct? | `uv run python test/parity.py --device mps` |
-| Is it correct for every local checkpoint? | `uv run python tools/local_verify.py` |
-| How fast is one request (headline numbers)? | `test/benchmark_latency.py`, added by PR #5 |
+| Is it correct for the supported local checkpoints? | `uv run python tools/local_verify.py` |
 | How fast is mlx-lm on the same prompts? | `python test/reference_mlx.py --output mlx.json`, in an environment with mlx-lm |
 | How does throughput change with batch size? | `uv run python test/benchmark.py --device mps` |
 
@@ -27,21 +26,28 @@ freed before HF loads, so both fit on a 16 GB machine. The first 16 tokens must
 match; later ones may differ where bf16 rounding decides between two candidates.
 
 Two inventory-recall prompts cross KV-block boundaries, and all their tokens
-must match. The reference has to
-repeat the first inventory item within the compared tokens; otherwise the case
-fails, because a corrupt first block could go unnoticed.
+must match even with `--min-match`. Both completions must repeat the first
+inventory item; otherwise the case fails, because a corrupt first block could
+go unnoticed.
 
 | Option | What it checks |
 | --- | --- |
 | `--mode batch` | Different prompt lengths and sampling settings in one batch |
 | `--mode prefix` | Each prompt cold, then again from the prefix cache |
 | `--prefill-chunk-size N` | Prefill split into chunks of at most N tokens |
-| `--logits` | Logits as well as tokens, within `--logit-atol` and `--logit-rtol` |
+| `--logits` | Logits at every step with shared token history, within `--logit-atol` and `--logit-rtol`; missing scores fail |
 | `--output FILE` | Writes the result, commits and machine as JSON |
 
 An engine that lacks a requested feature exits with status 2, which is not a
 pass. To check another checkout with these scripts, set `SLC_ENGINE_ROOT` to
-its path.
+its path. Parity rejects a package that resolves outside that checkout.
 
 `tools/local_verify.py` runs serial parity for each model and device in
-`config/verification.json`. It doesn't download models.
+`config/verification.json`. It doesn't download models. The default matrix
+contains Qwen3 checkpoints; it does not claim support for Qwen2.5. Each
+invocation prints its fresh evidence directory and writes `summary.json` there.
+Each model and device gets a separate JSON file; a crash without evidence is
+recorded as failed in the summary, never as an older passing result.
+
+The throughput benchmark includes every generated token in total tok/s. Its
+separate decode rate excludes the first token produced by prefill.

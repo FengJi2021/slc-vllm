@@ -67,6 +67,10 @@ def release_memory(device):
         torch.cuda.empty_cache()
 
 
+def engine_root():
+    return Path(os.environ.get("SLC_ENGINE_ROOT", HARNESS_ROOT)).expanduser().resolve()
+
+
 def metadata(config):
     """What was measured, and on which machine."""
     def git(root, *args):
@@ -78,14 +82,14 @@ def metadata(config):
         except importlib.metadata.PackageNotFoundError:
             return None
 
-    engine_root = os.environ.get("SLC_ENGINE_ROOT", HARNESS_ROOT)
+    root = engine_root()
     chip = platform.processor()
     if sys.platform == "darwin":
         chip = subprocess.check_output(["sysctl", "-n", "machdep.cpu.brand_string"], text=True).strip()
     return {
         "created_at": datetime.now(timezone.utc).isoformat(),
-        "engine_commit": git(engine_root, "rev-parse", "HEAD"),
-        "engine_dirty": bool(git(engine_root, "status", "--porcelain")),
+        "engine_commit": git(root, "rev-parse", "HEAD"),
+        "engine_dirty": bool(git(root, "status", "--porcelain")),
         "harness_commit": git(HARNESS_ROOT, "rev-parse", "HEAD"),
         "chip": chip,
         "packages": {name: version(name) for name in ("torch", "transformers", "mlx-lm")},
