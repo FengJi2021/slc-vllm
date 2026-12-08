@@ -16,14 +16,12 @@ from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
-    Gemma3TextConfig,
     LlamaConfig,
     Qwen2Config,
     Qwen3Config,
 )
 
 from dvllm.layers.attention import Attention
-from dvllm.models.dense import WindowAttention
 from dvllm.utils.context import reset_context, set_context
 from dvllm.utils.loader import load_model
 from dvllm.utils.model_registry import create_model
@@ -62,14 +60,8 @@ def tiny_configs():
     yield "llama_linear", LlamaConfig(
         **common, rope_scaling={"rope_type": "linear", "factor": 2.0}
     )
-    yield "gemma3_text", Gemma3TextConfig(
-        **common,
-        head_dim=8,
-        query_pre_attn_scalar=16,
-        sliding_window=4,
-        layer_types=["sliding_attention", "full_attention", "sliding_attention"],
-        final_logit_softcapping=3.0,
-        tie_word_embeddings=True,
+    yield "qwen2_window", Qwen2Config(
+        **common, use_sliding_window=True, sliding_window=4, max_window_layers=1
     )
 
 
@@ -89,13 +81,10 @@ class ModelParity(unittest.TestCase):
             .float()
             .eval()
         )
-        # HF initializes biases and Gemma norm offsets to zero. Nonzero values
-        # make these architectural differences observable in the parity test.
+        # Nonzero biases make missing projections observable in the parity test.
         with torch.no_grad():
             for name, param in hf.named_parameters():
-                if name.endswith(".bias") or (
-                    config.model_type == "gemma3_text" and "norm" in name
-                ):
+                if name.endswith(".bias"):
                     param.uniform_(-0.15, 0.15)
         with tempfile.TemporaryDirectory() as directory:
             hf.save_pretrained(
@@ -248,46 +237,7 @@ class ModelParity(unittest.TestCase):
     def test_hf_prefill_and_paged_decode(self):
         for name, config in tiny_configs():
             with self.subTest(architecture=name, device=self.device):
-                self.exercise(config, sharded=name in {"qwen3", "qwen2", "gemma3_text"})
-
-    def test_window_softcap_matches_explicit_reference(self):
-        torch.manual_seed(5)
-        q = torch.randn(9, 4, 8, device=self.device) * 3
-        k = torch.randn(9, 2, 8, device=self.device) * 3
-        v = torch.randn(9, 2, 8, device=self.device)
-        attention = WindowAttention(4, 8, 0.25, 2, window=4, softcap=1.5)
-        set_context(True)
-        actual = attention(q, k, v)
-        scores = torch.einsum("qhd,khd->hqk", q, k.repeat_interleave(2, 1)) * 0.25
-        scores = scores.div(1.5).tanh().mul(1.5)
-        delta = (
-            torch.arange(9, device=self.device)[:, None]
-            - torch.arange(9, device=self.device)[None, :]
-        )
-        scores.masked_fill_(~((delta >= 0) & (delta < 4)), -torch.inf)
-        expected = torch.einsum(
-            "hqk,khd->qhd", scores.softmax(-1), v.repeat_interleave(2, 1)
-        )
-        self.assert_logits(actual, expected)
-
-    def test_window_attention_scale_ignores_earlier_calls(self):
-        # On MPS, SDPA reuses the first scale it saw for a given set of shapes.
-        # Two models in one process (Gemma's scale, then Llama's) exposed it.
-        torch.manual_seed(5)
-        q = torch.randn(9, 4, 8, device=self.device) * 3
-        k = torch.randn(9, 2, 8, device=self.device) * 3
-        v = torch.randn(9, 2, 8, device=self.device)
-        keys, values = k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
-        position = torch.arange(9, device=self.device)
-        delta = position[:, None] - position[None, :]
-        blocked = ~((delta >= 0) & (delta < 4))
-        set_context(True)
-        for scale in (0.25, 0.5, 8**-0.5):
-            with self.subTest(scale=scale, device=self.device):
-                actual = WindowAttention(4, 8, scale, 2, window=4)(q, k, v)
-                scores = torch.einsum("qhd,khd->hqk", q, keys) * scale
-                probs = scores.masked_fill(blocked, -torch.inf).softmax(-1)
-                self.assert_logits(actual, torch.einsum("hqk,khd->qhd", probs, values))
+                self.exercise(config, sharded=name in {"qwen3", "qwen2", "qwen2_window"})
 
     def test_legacy_logits_remain_single_sequence_compatible(self):
         for name, config in tiny_configs():
@@ -455,7 +405,9 @@ class StartupRestoration(unittest.TestCase):
 
 class Registry(unittest.TestCase):
     def test_explicit_unsupported_architectures(self):
-        for model_type in ("qwen3_5", "qwen3_next", "qwen3_moe", "gemma3", "unknown"):
+        for model_type in (
+            "qwen3_5", "qwen3_next", "qwen3_moe", "gemma3", "gemma3_text", "unknown"
+        ):
             with (
                 self.subTest(model_type=model_type),
                 self.assertRaisesRegex(ValueError, "Unsupported model_type"),

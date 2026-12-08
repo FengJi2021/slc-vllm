@@ -40,8 +40,8 @@ metadata, including graph capture.
 `qwen3` keeps `Qwen3ForCausalLM_V2` in
 [qwen3_v2.py](../../dvllm/models/qwen3_v2.py), whose forward path is
 `Qwen3ForCausalLM_V2` → `Qwen3Model` → `TransfomerBlock.forward` →
-`self.attn` (`layers.attention.Attention`). `qwen2` (including Qwen2.5),
-`llama` and `gemma3_text` use `DenseForCausalLM` in
+`self.attn` (`layers.attention.Attention`). `qwen2` (including Qwen2.5)
+and `llama` use `DenseForCausalLM` in
 [dense.py](../../dvllm/models/dense.py), with HF parameter names and the same
 paged cache contract. Unsupported architecture types and quantized configs
 fail explicitly. Dense model loading currently requires tensor parallel size 1.
@@ -54,11 +54,8 @@ single-sequence runner behavior: only the last prefill row, and all decode
 rows in its existing layout. Batched serving must select each sequence's last
 query row explicitly.
 
-Gemma3 local/global layers use separate RoPE frequencies, offset RMSNorm,
-embedding scaling and extra residual norms. Its `WindowAttention` subclass
-uses causal SDPA with local masks on every device; score softcapping uses an
-explicit bounded query-chunk matrix. These layers do not use Flash Attention
-or CUDA graphs. All global KV positions remain in the paged cache.
+Qwen2 sliding-window layers use causal SDPA with local masks instead of Flash
+Attention. They keep global KV positions and trim history when reading it.
 
 For the existing Qwen3 implementation,
 On MPS, the block requests chunking when the flattened prefill length

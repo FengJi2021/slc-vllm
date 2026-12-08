@@ -1,8 +1,8 @@
 """Stop tokens from the model's configs reach the scheduler and the server.
 
-Gemma3 instruct models end a turn with <end_of_turn>, which is not the
-tokenizer's EOS. The tiny checkpoint here always generates that token, so a
-generation that misses it runs to max_tokens.
+The config can list a stop token in addition to the tokenizer's EOS. The tiny
+checkpoint always generates that token; without the stop ID, generation
+continues to max_tokens.
 """
 
 import asyncio
@@ -16,9 +16,9 @@ import torch
 from tokenizers import Tokenizer, models, pre_tokenizers
 from transformers import (
     AutoModelForCausalLM,
-    Gemma3TextConfig,
     GenerationConfig,
     PreTrainedTokenizerFast,
+    Qwen2Config,
 )
 
 from dvllm import LLM, SParams
@@ -30,14 +30,14 @@ VOCAB = ["<pad>", "<eos>", "<bos>", "<unk>", "<end_of_turn>", "hello", "world"]
 
 
 def save_checkpoint(directory, config_eos, generation_eos):
-    config = Gemma3TextConfig(
+    config = Qwen2Config(
         vocab_size=len(VOCAB),
         hidden_size=16,
         intermediate_size=16,
         num_hidden_layers=1,
         num_attention_heads=2,
         num_key_value_heads=1,
-        head_dim=8,
+        tie_word_embeddings=True,
         max_position_embeddings=256,
         eos_token_id=config_eos,
         pad_token_id=0,
@@ -47,8 +47,9 @@ def save_checkpoint(directory, config_eos, generation_eos):
     with torch.no_grad():
         for param in model.parameters():
             param.zero_()
-        # With every other weight zero, each position's logits are the (tied)
-        # embeddings' first column, so <end_of_turn> always wins.
+        # Keep the embedding through the residual path and final RMSNorm.
+        # The tied head ranks tokens by that same first embedding column.
+        model.model.norm.weight.fill_(1.0)
         model.model.embed_tokens.weight[:, 0] = 1.0
         model.model.embed_tokens.weight[END_OF_TURN, 0] = 2.0
     model.save_pretrained(directory, safe_serialization=True)
