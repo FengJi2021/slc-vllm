@@ -27,11 +27,22 @@ def _checkpoint_files(path):
     weight_map = None
     if index.exists():
         weight_map = json.loads(index.read_text())["weight_map"]
-        files = [root / name for name in sorted(set(weight_map.values()))]
-        if any(file.resolve().parent != root for file in files):
-            raise ValueError(
-                "Safetensors index must reference files inside the checkpoint directory"
-            )
+        # Hub snapshots link to blobs in the same repository's cache directory.
+        allowed_parents = {root}
+        if root.parent.name == "snapshots":
+            allowed_parents.add(root.parent.parent / "blobs")
+        files = []
+        for name in sorted(set(weight_map.values())):
+            file = root / name
+            if (
+                name in {"", ".", ".."}
+                or Path(name).name != name
+                or file.resolve().parent not in allowed_parents
+            ):
+                raise ValueError(
+                    "Safetensors index must name files in the checkpoint or its Hub cache blobs"
+                )
+            files.append(file)
     else:
         files = sorted(root.glob("*.safetensors"))
     if not files:

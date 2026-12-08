@@ -22,8 +22,8 @@ the KV cache, and on CUDA without `enforce_eager` captures CUDA graphs.
    sequence).
 3. The sampler picks tokens (rank 0 only).
 
-With `tensor_parallel_size > 1`, rank 0 sends each call to the other ranks
-over shared memory (`write_shm` / `loop`).
+Startup rejects `tensor_parallel_size` other than 1 before loading the
+checkpoint configuration or starting any worker ranks.
 
 `Context` may also receive the original host tuples as `cu_seqlens_q_host`,
 `cu_seqlens_k_host`, `context_lens_host` and `slot_mapping_host`. Input
@@ -172,7 +172,9 @@ When output is nonsense or NaN:
    Q/K/V tensors copy directly into disjoint slices of its fused parameter;
    no checkpoint-sized tensor dictionary or merged copy is retained. Missing,
    unexpected, duplicate and mismatched tensors fail; tied aliases may be
-   omitted but must agree if both are saved. Indexed shards are supported.
+   omitted but must agree if both are saved. Indexed shard names must be
+   basenames; in a Hugging Face cache snapshot, shards may link to the same
+   repository's `blobs/` directory.
 3. Register the exact `hf_config.model_type` in `utils/model_registry.py`.
    Add offline tiny HF prefill and paged decode parity cases in
    `test/test_models.py`, crossing physical cache blocks and any sliding window.

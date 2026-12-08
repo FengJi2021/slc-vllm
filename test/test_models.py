@@ -10,6 +10,7 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import load_file, save_file
@@ -384,7 +385,71 @@ class StrictLoading(unittest.TestCase):
                 load_model(create_model(config), directory)
 
 
+    def test_indexed_hub_snapshot_loads_only_local_or_repo_blobs(self):
+        def write_index(entries):
+            index.write_text(json.dumps({"weight_map": entries}))
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "models--example--tiny"
+            blobs = repo / "blobs"
+            snapshot = repo / "snapshots" / ("a" * 40)
+            blobs.mkdir(parents=True)
+            snapshot.mkdir(parents=True)
+            config, weights = self.checkpoint(snapshot)
+            (snapshot / "model.safetensors").unlink()
+            keys = sorted(weights)
+            filenames = [f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)]
+            index = snapshot / "model.safetensors.index.json"
+            weight_map = {}
+            for i, shard in enumerate(filenames):
+                tensors = {key: weights[key] for key in keys[i::2]}
+                weight_map.update(dict.fromkeys(tensors, shard))
+                blob = f"blob-{i}"
+                save_file(tensors, str(blobs / blob))
+                (snapshot / shard).symlink_to(Path("../../blobs") / blob)
+            write_index(weight_map)
+            model = create_model(config)
+            load_model(model, snapshot)
+            torch.testing.assert_close(
+                model.model.embed_tokens.weight, weights["model.embed_tokens.weight"]
+            )
+
+            for name in (str(blobs / "blob-0"), "../../blobs/blob-0", ".."):
+                with self.subTest(name=name):
+                    write_index(dict.fromkeys(keys, name))
+                    with self.assertRaisesRegex(ValueError, "Safetensors index"):
+                        load_model(create_model(config), snapshot)
+
+            write_index(weight_map)
+            shard = snapshot / filenames[0]
+            shard.unlink()
+            outside = Path(directory) / "outside.safetensors"
+            (blobs / "blob-0").rename(outside)
+            shard.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "Safetensors index"):
+                load_model(create_model(config), snapshot)
+
+
 class StartupRestoration(unittest.TestCase):
+    def test_tensor_parallel_rejected_before_config_loading_or_spawn(self):
+        from dvllm.engine.llm_engine import LLMEngine
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "dvllm.config.AutoConfig.from_pretrained",
+                side_effect=AssertionError("configuration loaded before rank validation"),
+            ) as load_config,
+            patch("dvllm.engine.llm_engine.mp.get_context") as get_context,
+            patch("dvllm.engine.llm_engine.RunModel") as run_model,
+        ):
+            for device in ("cpu", "mps", "cuda", "auto"):
+                with self.subTest(device=device):
+                    with self.assertRaisesRegex(ValueError, "tensor_parallel_size=1"):
+                        LLMEngine(directory, device_type=device, tensor_parallel_size=2)
+            load_config.assert_not_called()
+            get_context.assert_not_called()
+            run_model.assert_not_called()
     def test_bad_architecture_and_missing_weights_restore_torch_defaults(self):
         from dvllm.engine.run_model import RunModel
 
