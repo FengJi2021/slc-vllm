@@ -205,9 +205,8 @@ litellm.completion(
 ## Limitations
 
 - **One request at a time.** The engine's batched path isn't correct for
-  serving yet: multi-sequence prefill samples only one token, the built-in
-  sampler applies one temperature to the whole batch, and prefix-cache hits
-  are ignored by the non-CUDA attention. The server therefore runs one
+  serving yet: multi-sequence prefill samples only one token, and the built-in
+  sampler applies one temperature to the whole batch. The server therefore runs one
   sequence at a time on a dedicated worker thread. Concurrent requests wait
   in a FIFO queue and don't fail, so total throughput does not grow with
   concurrency. The server also clears prefix-cache hashes before each

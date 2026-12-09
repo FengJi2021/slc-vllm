@@ -23,8 +23,8 @@ item when it's done; its record is the PR and the benchmark row.
 ## Throughput
 
 4. **Correct batched serving.** Batched prefill samples every sequence;
-   per-sequence sampling params in the engine sampler; MPS/CPU attention
-   reads prefix-cached blocks. Then let the server batch concurrent requests
+   per-sequence sampling params in the engine sampler; a fully cached prompt
+   keeps one token to prefill. Then let the server batch concurrent requests
    and keep the prefix cache across requests.
 5. **Continuous batching with mixed prefill/decode steps** and chunked
    prefill, so a long prompt doesn't stall running decodes.

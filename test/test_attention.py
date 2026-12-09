@@ -238,6 +238,20 @@ class AttentionReference(unittest.TestCase):
                 self.assertEqual(self.attn.k_cache.count_nonzero().item(), 0)
                 self.assertEqual(self.attn.v_cache.count_nonzero().item(), 0)
 
+    def test_out_of_range_slot_leaves_both_caches_unchanged(self):
+        for k_pages, v_pages in ((8, 8), (9, 8), (8, 9)):
+            self.attn.k_cache = torch.zeros(k_pages, 4, 2, 4, device=self.device)
+            self.attn.v_cache = torch.zeros(v_pages, 4, 2, 4, device=self.device)
+            for slots in ([32], [1, 32], [1, 31, 32]):
+                with self.subTest(k_pages=k_pages, v_pages=v_pages, slots=slots):
+                    ctx = Context(slot_mapping_host=tuple(slots))
+                    with self.assertRaisesRegex(IndexError, "slot_mapping"):
+                        self.attn._store_kvcache(
+                            self.rand(len(slots)), self.rand(len(slots)), ctx
+                        )
+                    self.assertEqual(self.attn.k_cache.count_nonzero().item(), 0)
+                    self.assertEqual(self.attn.v_cache.count_nonzero().item(), 0)
+
     def test_mapping_row_count_matches_both_projections(self):
         self.attn.k_cache.zero_()
         self.attn.v_cache.zero_()

@@ -33,8 +33,8 @@ docstring of `worker.py` and [LESSONS.md](../../LESSONS.md#batching)).
 Concurrent requests queue rather than fail, so throughput doesn't grow with
 concurrency. Lifting this is the top throughput item in the
 [roadmap](../roadmap.md); it needs batched prefill that samples every
-sequence, per-sequence sampling params, and prefix-cache-aware MPS
-attention, each proven by parity at batch size > 1.
+sequence and per-sequence sampling params, each proven by parity at batch
+size > 1.
 
 ## Metrics
 
