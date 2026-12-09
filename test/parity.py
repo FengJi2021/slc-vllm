@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Greedy-decode parity against HF transformers, including paged-cache edges.
 
-The short prompts check ordinary generation. Two longer cases exercise a
-prefilled multi-block cache and decode crossing the first 256-token block
-boundary. A boundary case that ends before reaching the next block fails
-coverage rather than silently passing.
+The short prompts check ordinary generation. Longer cases exercise a
+prefilled multi-block cache, decode crossing the first 256-token block
+boundary, and a history past 1,024 tokens, where Metal attention has failed.
+A boundary case that ends before reaching the next block fails coverage
+rather than silently passing.
 
     uv run python test/parity.py --model ~/huggingface/Qwen3-0.6B --device cpu
 
@@ -43,7 +44,7 @@ from dvllm.config import Config
 from dvllm.engine.seq import Sequence
 
 BLOCK_SIZE = 256
-MAX_MODEL_LEN = 1024
+MAX_MODEL_LEN = 1536
 PROMPTS = [
     "What is the capital of France?",
     "List the first ten prime numbers.",
@@ -82,7 +83,8 @@ def build_cases(tokenizer):
         lines = "".join(f"Item {i + 1}: {item}.\n" for i, item in enumerate(items))
         inventory = tokenizer.encode(lines, add_special_tokens=False)
     for name, length in (("decode crosses first KV block (inventory recall)", 250),
-                         ("prefill spans four KV blocks (inventory recall)", 773)):
+                         ("prefill spans four KV blocks (inventory recall)", 773),
+                         ("history passes 1,024 tokens (inventory recall)", 1300)):
         budget = length - len(prefix_ids) - len(suffix_ids)
         if budget < 1:
             raise ValueError("chat template is too large for the cache-boundary cases")

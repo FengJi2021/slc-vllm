@@ -9,6 +9,7 @@ a Mac. A result covers only the model, device and mode that ran.
 | Is it correct for the supported local checkpoints? | `uv run python tools/local_verify.py` |
 | How fast is mlx-lm on the same prompts? | `python test/reference_mlx.py --output mlx.json`, in an environment with mlx-lm |
 | How does throughput change with batch size? | `uv run python test/benchmark.py --device mps` |
+| What is the single-request engine latency? | `uv run python test/benchmark_latency.py --device mps --output result.json` |
 
 ## One job at a time
 
@@ -25,8 +26,9 @@ system releases the lock when its holder exits; never delete the file.
 freed before HF loads, so both fit on a 16 GB machine. The first 16 tokens must
 match; later ones may differ where bf16 rounding decides between two candidates.
 
-Two inventory-recall prompts cross KV-block boundaries, and all their tokens
-must match even with `--min-match`. Both completions must repeat the first
+Three inventory-recall prompts cover a decode page crossing, multi-page
+prefill, and a history above 1,024 tokens. All their tokens must match even
+with `--min-match`. Both completions must repeat the first
 inventory item; otherwise the case fails, because a corrupt first block could
 go unnoticed.
 
