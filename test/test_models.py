@@ -10,20 +10,20 @@ from pathlib import Path
 import tempfile
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 from safetensors.torch import load_file, save_file
 from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
-    Gemma3TextConfig,
+    GenerationConfig,
     LlamaConfig,
     Qwen2Config,
     Qwen3Config,
 )
 
 from dvllm.layers.attention import Attention
-from dvllm.models.dense import WindowAttention
 from dvllm.utils.context import reset_context, set_context
 from dvllm.utils.loader import load_model
 from dvllm.utils.model_registry import create_model
@@ -62,14 +62,8 @@ def tiny_configs():
     yield "llama_linear", LlamaConfig(
         **common, rope_scaling={"rope_type": "linear", "factor": 2.0}
     )
-    yield "gemma3_text", Gemma3TextConfig(
-        **common,
-        head_dim=8,
-        query_pre_attn_scalar=16,
-        sliding_window=4,
-        layer_types=["sliding_attention", "full_attention", "sliding_attention"],
-        final_logit_softcapping=3.0,
-        tie_word_embeddings=True,
+    yield "qwen2_window", Qwen2Config(
+        **common, use_sliding_window=True, sliding_window=4, max_window_layers=1
     )
 
 
@@ -89,13 +83,10 @@ class ModelParity(unittest.TestCase):
             .float()
             .eval()
         )
-        # HF initializes biases and Gemma norm offsets to zero. Nonzero values
-        # make these architectural differences observable in the parity test.
+        # Nonzero biases make missing projections observable in the parity test.
         with torch.no_grad():
             for name, param in hf.named_parameters():
-                if name.endswith(".bias") or (
-                    config.model_type == "gemma3_text" and "norm" in name
-                ):
+                if name.endswith(".bias"):
                     param.uniform_(-0.15, 0.15)
         with tempfile.TemporaryDirectory() as directory:
             hf.save_pretrained(
@@ -248,46 +239,7 @@ class ModelParity(unittest.TestCase):
     def test_hf_prefill_and_paged_decode(self):
         for name, config in tiny_configs():
             with self.subTest(architecture=name, device=self.device):
-                self.exercise(config, sharded=name in {"qwen3", "qwen2", "gemma3_text"})
-
-    def test_window_softcap_matches_explicit_reference(self):
-        torch.manual_seed(5)
-        q = torch.randn(9, 4, 8, device=self.device) * 3
-        k = torch.randn(9, 2, 8, device=self.device) * 3
-        v = torch.randn(9, 2, 8, device=self.device)
-        attention = WindowAttention(4, 8, 0.25, 2, window=4, softcap=1.5)
-        set_context(True)
-        actual = attention(q, k, v)
-        scores = torch.einsum("qhd,khd->hqk", q, k.repeat_interleave(2, 1)) * 0.25
-        scores = scores.div(1.5).tanh().mul(1.5)
-        delta = (
-            torch.arange(9, device=self.device)[:, None]
-            - torch.arange(9, device=self.device)[None, :]
-        )
-        scores.masked_fill_(~((delta >= 0) & (delta < 4)), -torch.inf)
-        expected = torch.einsum(
-            "hqk,khd->qhd", scores.softmax(-1), v.repeat_interleave(2, 1)
-        )
-        self.assert_logits(actual, expected)
-
-    def test_window_attention_scale_ignores_earlier_calls(self):
-        # On MPS, SDPA reuses the first scale it saw for a given set of shapes.
-        # Two models in one process (Gemma's scale, then Llama's) exposed it.
-        torch.manual_seed(5)
-        q = torch.randn(9, 4, 8, device=self.device) * 3
-        k = torch.randn(9, 2, 8, device=self.device) * 3
-        v = torch.randn(9, 2, 8, device=self.device)
-        keys, values = k.repeat_interleave(2, 1), v.repeat_interleave(2, 1)
-        position = torch.arange(9, device=self.device)
-        delta = position[:, None] - position[None, :]
-        blocked = ~((delta >= 0) & (delta < 4))
-        set_context(True)
-        for scale in (0.25, 0.5, 8**-0.5):
-            with self.subTest(scale=scale, device=self.device):
-                actual = WindowAttention(4, 8, scale, 2, window=4)(q, k, v)
-                scores = torch.einsum("qhd,khd->hqk", q, keys) * scale
-                probs = scores.masked_fill(blocked, -torch.inf).softmax(-1)
-                self.assert_logits(actual, torch.einsum("hqk,khd->qhd", probs, values))
+                self.exercise(config, sharded=name in {"qwen3", "qwen2", "qwen2_window"})
 
     def test_legacy_logits_remain_single_sequence_compatible(self):
         for name, config in tiny_configs():
@@ -384,7 +336,87 @@ class StrictLoading(unittest.TestCase):
                 load_model(create_model(config), directory)
 
 
+    def test_indexed_hub_snapshot_loads_only_local_or_repo_blobs(self):
+        def write_index(entries):
+            index.write_text(json.dumps({"weight_map": entries}))
+
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory) / "models--example--tiny"
+            blobs = repo / "blobs"
+            snapshot = repo / "snapshots" / ("a" * 40)
+            blobs.mkdir(parents=True)
+            snapshot.mkdir(parents=True)
+            config, weights = self.checkpoint(snapshot)
+            (snapshot / "model.safetensors").unlink()
+            keys = sorted(weights)
+            filenames = [f"model-{i:05d}-of-00002.safetensors" for i in (1, 2)]
+            index = snapshot / "model.safetensors.index.json"
+            weight_map = {}
+            for i, shard in enumerate(filenames):
+                tensors = {key: weights[key] for key in keys[i::2]}
+                weight_map.update(dict.fromkeys(tensors, shard))
+                blob = f"blob-{i}"
+                save_file(tensors, str(blobs / blob))
+                (snapshot / shard).symlink_to(Path("../../blobs") / blob)
+            write_index(weight_map)
+            model = create_model(config)
+            load_model(model, snapshot)
+            torch.testing.assert_close(
+                model.model.embed_tokens.weight, weights["model.embed_tokens.weight"]
+            )
+
+            for name in (str(blobs / "blob-0"), "../../blobs/blob-0", ".."):
+                with self.subTest(name=name):
+                    write_index(dict.fromkeys(keys, name))
+                    with self.assertRaisesRegex(ValueError, "Safetensors index"):
+                        load_model(create_model(config), snapshot)
+
+            write_index(weight_map)
+            shard = snapshot / filenames[0]
+            shard.unlink()
+            outside = Path(directory) / "outside.safetensors"
+            (blobs / "blob-0").rename(outside)
+            shard.symlink_to(outside)
+            with self.assertRaisesRegex(ValueError, "Safetensors index"):
+                load_model(create_model(config), snapshot)
+
+
+    def test_only_the_legacy_inv_freq_buffer_is_ignored(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config, weights = self.checkpoint(directory)
+            file = str(Path(directory) / "model.safetensors")
+            buffer = torch.ones(4)
+            legacy = "model.layers.0.self_attn.rotary_emb.inv_freq"
+            save_file({**weights, legacy: buffer}, file)
+            load_model(create_model(config), directory)
+            for name in (legacy + "_extra", "model.rotary_emb.inv_freq"):
+                with self.subTest(name=name):
+                    save_file({**weights, name: buffer}, file)
+                    with self.assertRaisesRegex(ValueError, "Unexpected"):
+                        load_model(create_model(config), directory)
+
+
 class StartupRestoration(unittest.TestCase):
+    def test_tensor_parallel_rejected_before_config_loading_or_spawn(self):
+        from dvllm.engine.llm_engine import LLMEngine
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch(
+                "dvllm.config.AutoConfig.from_pretrained",
+                side_effect=AssertionError("configuration loaded before rank validation"),
+            ) as load_config,
+            patch("dvllm.engine.llm_engine.mp.get_context") as get_context,
+            patch("dvllm.engine.llm_engine.RunModel") as run_model,
+        ):
+            for device in ("cpu", "mps", "cuda", "auto"):
+                with self.subTest(device=device):
+                    with self.assertRaisesRegex(ValueError, "tensor_parallel_size=1"):
+                        LLMEngine(directory, device_type=device, tensor_parallel_size=2)
+            load_config.assert_not_called()
+            get_context.assert_not_called()
+            run_model.assert_not_called()
+
     def test_bad_architecture_and_missing_weights_restore_torch_defaults(self):
         from dvllm.engine.run_model import RunModel
 
@@ -410,9 +442,38 @@ class StartupRestoration(unittest.TestCase):
                 self.assertEqual(torch.get_default_device(), original_device)
 
 
+class GenerationEOS(unittest.TestCase):
+    def test_zero_generation_config_eos_stops_for_scalar_and_list(self):
+        from dvllm.engine.llm_engine import LLMEngine
+        from dvllm.sparams import SParams
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("dvllm.engine.llm_engine.RunModel") as run_model,
+            patch("dvllm.engine.llm_engine.AutoTokenizer.from_pretrained") as load_tokenizer,
+            patch("dvllm.engine.llm_engine.atexit.register"),
+        ):
+            next(tiny_configs())[1].save_pretrained(directory)
+            load_tokenizer.return_value.eos_token_id = 2
+            run_model.return_value.call.return_value = [0]
+            for eos in (0, [0]):
+                with self.subTest(eos=eos):
+                    GenerationConfig(eos_token_id=eos).save_pretrained(directory)
+                    engine = LLMEngine(directory, device_type="cpu", num_kvcache_blocks=1)
+                    try:
+                        [output] = engine.generate(
+                            [[7]], SParams(max_tokens=3), use_tqdm=False
+                        )
+                        self.assertEqual(output["token_ids"], [0])
+                    finally:
+                        engine.exit()
+
+
 class Registry(unittest.TestCase):
     def test_explicit_unsupported_architectures(self):
-        for model_type in ("qwen3_5", "qwen3_next", "qwen3_moe", "gemma3", "unknown"):
+        for model_type in (
+            "qwen3_5", "qwen3_next", "qwen3_moe", "gemma3", "gemma3_text", "unknown"
+        ):
             with (
                 self.subTest(model_type=model_type),
                 self.assertRaisesRegex(ValueError, "Unsupported model_type"),

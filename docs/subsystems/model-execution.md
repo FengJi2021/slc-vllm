@@ -23,8 +23,8 @@ the KV cache, and on CUDA without `enforce_eager` captures CUDA graphs.
    sequence).
 3. The sampler picks tokens (rank 0 only).
 
-With `tensor_parallel_size > 1`, rank 0 sends each call to the other ranks
-over shared memory (`write_shm` / `loop`).
+Startup rejects `tensor_parallel_size` other than 1 before loading the
+checkpoint configuration or starting any worker ranks.
 
 `Context` may also receive the original host tuples as `cu_seqlens_q_host`,
 `cu_seqlens_k_host`, `context_lens_host` and `slot_mapping_host`. Input
@@ -46,8 +46,8 @@ weights, and reconstruct a dense matrix on each linear forward. See
 `qwen3` keeps `Qwen3ForCausalLM_V2` in
 [qwen3_v2.py](../../dvllm/models/qwen3_v2.py), whose forward path is
 `Qwen3ForCausalLM_V2` → `Qwen3Model` → `TransfomerBlock.forward` →
-`self.attn` (`layers.attention.Attention`). `qwen2` (including Qwen2.5),
-`llama` and `gemma3_text` use `DenseForCausalLM` in
+`self.attn` (`layers.attention.Attention`). `qwen2` (including Qwen2.5)
+and `llama` use `DenseForCausalLM` in
 [dense.py](../../dvllm/models/dense.py), with HF parameter names and the same
 paged cache contract. Unsupported architecture types and quantized configs
 fail explicitly. Dense model loading currently requires tensor parallel size 1.
@@ -60,11 +60,8 @@ single-sequence runner behavior: only the last prefill row, and all decode
 rows in its existing layout. Batched serving must select each sequence's last
 query row explicitly.
 
-Gemma3 local/global layers use separate RoPE frequencies, offset RMSNorm,
-embedding scaling and extra residual norms. Its `WindowAttention` subclass
-uses causal SDPA with local masks on every device; score softcapping uses an
-explicit bounded query-chunk matrix. These layers do not use Flash Attention
-or CUDA graphs. All global KV positions remain in the paged cache.
+Qwen2 sliding-window layers use causal SDPA with local masks instead of Flash
+Attention. They keep global KV positions and trim history when reading it.
 
 For the existing Qwen3 implementation,
 On MPS, the block requests chunking when the flattened prefill length
@@ -88,8 +85,10 @@ to one device path is checked against the others.
 
 Fallback writes flatten the cache's page/offset dimensions and copy one slice
 per contiguous run of slots. Don't replace this with `index_copy_`: on MPS it
-rewrites the whole cache layer, which made decode 2-5x slower on Qwen3-0.6B. `slot_mapping == -1` means padding and never writes a
-physical slot; nonnegative slots must be unique within the step. The cache
+rewrites the whole cache layer, which made decode several times slower on
+Qwen3-0.6B. `slot_mapping == -1` means padding and never writes a physical
+slot; nonnegative slots must be unique within the step. The fallback rejects
+an out-of-range slot for either cache before writing any rows. The cache
 layout is contiguous `[num_blocks, block_size, num_kv_heads, head_dim]`.
 
 For prefill, `cu_seqlens_q` counts fresh queries and `cu_seqlens_k` counts
@@ -178,7 +177,9 @@ When output is nonsense or NaN:
    Q/K/V tensors copy directly into disjoint slices of its fused parameter;
    no checkpoint-sized tensor dictionary or merged copy is retained. Missing,
    unexpected, duplicate and mismatched tensors fail; tied aliases may be
-   omitted but must agree if both are saved. Indexed shards are supported.
+   omitted but must agree if both are saved. Indexed shard names must be
+   basenames; in a Hugging Face cache snapshot, shards may link to the same
+   repository's `blobs/` directory.
 3. Register the exact `hf_config.model_type` in `utils/model_registry.py`.
    Add offline tiny HF prefill and paged decode parity cases in
    `test/test_models.py`, crossing physical cache blocks and any sliding window.

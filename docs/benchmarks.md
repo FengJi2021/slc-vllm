@@ -46,18 +46,19 @@ number moves so the trend stays visible.
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 2026-10-08 | 9cdee86 | Mac mini M4 16 GB | dvllm (server, MPS) | short | 0.1–0.3 | | 21–24 | |
 | 2026-10-08 | 9cdee86 | Mac mini M4 16 GB | dvllm (server, MPS) | ~1500 | ~3.8 | | 21–24 | |
-| 2026-12-03 | 2d94312 | Mac mini M4 16 GB | dvllm (engine, MPS) | 128 | 0.392 | 327 | 16.4 | 2.36 GB |
-| 2026-12-03 | 2d94312 | Mac mini M4 16 GB | dvllm (engine, MPS) | 512 | 1.506 | 340 | 9.4 | 2.40 GB |
-| 2026-12-03 | 2d94312 | Mac mini M4 16 GB | dvllm (engine, MPS) | 1536 | 3.704 | 415 | 6.3 | 2.76 GB |
-| 2026-12-03 | PR #5 | Mac mini M4 16 GB | dvllm (engine, MPS) | 128 | 0.078 | 1647 | 26.5 | 2.36 GB |
-| 2026-12-03 | PR #5 | Mac mini M4 16 GB | dvllm (engine, MPS) | 512 | 0.233 | 2203 | 21.2 | 2.40 GB |
-| 2026-12-03 | PR #5 | Mac mini M4 16 GB | dvllm (engine, MPS) | 1536 | 0.980 | 1569 | 12.6 | 2.76 GB |
+| 2026-12-04 | 964d8b0 | Mac mini M4 16 GB | dvllm (engine, MPS) | 128 | 0.413 | 311 | 20.2 | 2.36 GB |
+| 2026-12-04 | 964d8b0 | Mac mini M4 16 GB | dvllm (engine, MPS) | 512 | 1.552 | 330 | 16.3 | 2.41 GB |
+| 2026-12-04 | 964d8b0 | Mac mini M4 16 GB | dvllm (engine, MPS) | 1536 | 3.862 | 398 | 11.0 | 2.77 GB |
+| 2026-12-04 | eccb5e9 (PR #5) | Mac mini M4 16 GB | dvllm (engine, MPS) | 128 | 0.071 | 1815 | 31.6 | 2.36 GB |
+| 2026-12-04 | eccb5e9 (PR #5) | Mac mini M4 16 GB | dvllm (engine, MPS) | 512 | 0.231 | 2221 | 22.3 | 2.41 GB |
+| 2026-12-04 | eccb5e9 (PR #5) | Mac mini M4 16 GB | dvllm (engine, MPS) | 1536 | 0.915 | 1678 | 12.9 | 2.85 GB |
 | 2026-12-03 | mlx-lm 0.32.2 | Mac mini M4 16 GB | mlx-lm | 128 | 0.061 | 2110 | 77.3 | 1.39 GB |
 | 2026-12-03 | mlx-lm 0.32.2 | Mac mini M4 16 GB | mlx-lm | 512 | 0.173 | 2964 | 73.4 | 1.60 GB |
 | 2026-12-03 | mlx-lm 0.32.2 | Mac mini M4 16 GB | mlx-lm | 1536 | 0.507 | 3031 | 68.5 | 1.88 GB |
 
-The 2026-12-03 rows use the same checkpoint and exact prompt token ids: one
-warmup, then the mean of three trials of 64 greedy tokens. Run the dvllm rows
+The December rows use the same checkpoint and exact prompt token ids: one
+warmup, then the mean of three trials of 64 greedy tokens. The 2026-12-04 rows
+average two such runs per commit, alternating between the commits. Run the dvllm rows
 with `uv run python test/benchmark_latency.py --output result.json`; add
 `--engine-root <checkout>` to measure another commit. TTFT excludes
 tokenization and HTTP. Memory isn't comparable across engines: dvllm is

@@ -206,6 +206,10 @@ class Attention(nn.Module):
         # Copy slices rather than index_copy_: on MPS index_copy_ rewrites the
         # whole cache layer, so even a one-token decode write costs O(cache).
         k_flat, v_flat = self.k_cache.flatten(0, 1), self.v_cache.flatten(0, 1)
+        capacity = min(k_flat.size(0), v_flat.size(0))
+        # Slices clamp out-of-range ends; reject the whole write before copying.
+        if any(slot + end - start > capacity for start, end, slot in runs):
+            raise IndexError("slot_mapping references a slot outside the KV cache")
         for start, end, slot in runs:
             k_flat[slot : slot + end - start].copy_(k[start:end])
             v_flat[slot : slot + end - start].copy_(v[start:end])

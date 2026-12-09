@@ -35,7 +35,8 @@ class Config:
             raise ValueError("experimental packed weights require one CPU/MPS device")
         assert os.path.isdir(self.model)
         assert self.kvcache_block_size % 256 == 0
-        assert 1 <= self.tensor_parallel_size <= 8
+        if self.tensor_parallel_size != 1:
+            raise ValueError("Dense model loading currently supports tensor_parallel_size=1 only")
         self.hf_config = AutoConfig.from_pretrained(self.model)
         self.max_model_len = min(
             self.max_model_len, self.hf_config.max_position_embeddings
