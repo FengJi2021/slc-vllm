@@ -68,7 +68,7 @@ class WindowAttention(Attention):
         pieces = []
         for start in range(0, q.shape[2], 256):
             end = min(start + 256, q.shape[2])
-            # Trim history as well as query rows so sliding layers stay bounded.
+            # Bound each SDPA call, not the preceding history gather or expansion.
             key_start = max(0, query_start + start - self.window + 1)
             key_end = query_start + end
             keys, values = k[:, :, key_start:key_end], v[:, :, key_start:key_end]

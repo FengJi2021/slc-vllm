@@ -54,10 +54,12 @@ single-sequence runner behavior: only the last prefill row, and all decode
 rows in its existing layout. Batched serving must select each sequence's last
 query row explicitly.
 
-Qwen2 sliding-window layers use causal SDPA with local masks instead of Flash
-Attention. They keep global KV positions and trim history when reading it.
+Qwen2 sliding-window layers keep global KV positions and use causal SDPA
+with local masks instead of Flash Attention. The window limits the key/value
+inputs to SDPA; the paged cache still gathers the full history and expands it
+across query heads before slicing. Qwen3 only supports full-attention layers
+and rejects configurations that request sliding layers.
 
-For the existing Qwen3 implementation,
 On MPS, the block requests chunking when the flattened prefill length
 exceeds `chunked_threshold` (4096 by default); `Attention` implements it in
 `_fallback_chunked_prefill_sequence`, masking each query chunk against the

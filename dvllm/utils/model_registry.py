@@ -41,6 +41,12 @@ def create_model(config):
         raise ValueError(
             "RoPE needs an even head_dim and query heads divisible by KV heads"
         )
+    # HF resolves window flags and explicit overrides into per-layer types.
+    layer_types = getattr(config, "layer_types", None) or ()
+    if model_type == "qwen3" and "sliding_attention" in layer_types:
+        raise ValueError(
+            "Qwen3 sliding-window layers are unsupported; use a full-attention checkpoint"
+        )
     scaling = getattr(config, "rope_scaling", None)
     if (
         model_type == "qwen3"

@@ -418,6 +418,36 @@ class Registry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Quantized"):
             create_model(config)
 
+    def test_qwen3_sliding_layers_are_rejected(self):
+        for options in (
+            {"max_window_layers": 1},
+            {"layer_types": ["full_attention", "sliding_attention", "full_attention"]},
+        ):
+            with self.subTest(options=options):
+                config = Qwen3Config(
+                    vocab_size=97, hidden_size=32, intermediate_size=64,
+                    num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+                    head_dim=8, use_sliding_window=True, sliding_window=4, **options,
+                )
+                self.assertIn("sliding_attention", config.layer_types)
+                with self.assertRaisesRegex(ValueError, "Qwen3 sliding-window"):
+                    create_model(config)
+
+    def test_qwen3_full_attention_allows_unused_window_fields(self):
+        for options in (
+            {"use_sliding_window": False, "max_window_layers": 1},
+            {"use_sliding_window": True, "max_window_layers": 3},
+            {"use_sliding_window": True, "layer_types": ["full_attention"] * 3},
+        ):
+            with self.subTest(options=options):
+                config = Qwen3Config(
+                    vocab_size=97, hidden_size=32, intermediate_size=64,
+                    num_hidden_layers=3, num_attention_heads=4, num_key_value_heads=2,
+                    head_dim=8, sliding_window=4, **options,
+                )
+                self.assertEqual(config.layer_types, ["full_attention"] * 3)
+                self.assertEqual(len(create_model(config).layers), 3)
+
     def test_qwen3_larger_config_shapes_without_weight_allocation(self):
         # Public dense profiles; this is shape compatibility, not real-weight
         # certification or a claim that the checkpoint fits this machine.
