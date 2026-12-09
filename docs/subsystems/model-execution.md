@@ -79,8 +79,9 @@ to one device path is checked against the others.
 
 Fallback writes flatten the cache's page/offset dimensions and copy one slice
 per contiguous run of slots. Don't replace this with `index_copy_`: on MPS it
-rewrites the whole cache layer, which made decode 2-5x slower on Qwen3-0.6B. `slot_mapping == -1` means padding and never writes a
-physical slot; nonnegative slots must be unique within the step. The cache
+rewrites the whole cache layer, which made decode several times slower on Qwen3-0.6B. `slot_mapping == -1` means padding and never writes a
+physical slot; nonnegative slots must be unique within the step. The fallback rejects a slot outside either cache before writing
+any rows. The cache
 layout is contiguous `[num_blocks, block_size, num_kv_heads, head_dim]`.
 
 For prefill, `cu_seqlens_q` counts fresh queries and `cu_seqlens_k` counts

@@ -8,10 +8,9 @@ Why serialize?
     the last position of the flattened batch), so batched prefill would
     hand the wrong token to the wrong request.
   * The built-in ``Sampler`` applies a single temperature to the whole batch.
-  * The non-CUDA prefill attention ignores prefix-cached KV blocks, so a
-    prefix-cache hit (e.g. two requests sharing a long system prompt) would
-    produce garbage. CUDA prefix reuse is unvalidated too: its flash-attn
-    paged-prefill inputs need a separate CUDA correctness check.
+  * Prefix reuse isn't ready for serving. Prefill attention reads cached KV
+    blocks, but a fully cached prompt leaves no token to prefill and crashes,
+    and the CUDA flash-attn paged prefill has never run on a GPU.
 
   So the server runs exactly one sequence at a time on a dedicated thread,
   clears the prefix-cache hash table before each request, and replaces the
@@ -184,8 +183,8 @@ class EngineWorker:
         sch = self.scheduler
         t_start = time.perf_counter()
 
-        # Prefix caching is unsafe with the non-CUDA attention path (see module
-        # docstring), so forget all cached block hashes before each request.
+        # Prefix reuse isn't ready for serving (see module docstring), so forget
+        # all cached block hashes before each request.
         sch.block_manager.hash_to_block_id.clear()
 
         sp = SParams(

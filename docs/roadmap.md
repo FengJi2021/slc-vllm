@@ -8,7 +8,7 @@ item when it's done; its record is the PR and the benchmark row.
 
 1. **Stop copying the KV history every decode step.** MPS/CPU decode gathers
    each sequence's full history and repeats its KV heads in every layer
-   (`layers/attention.py`), so decode slows as the context grows (26 tok/s at
+   (`layers/attention.py`), so decode slows as the context grows (32 tok/s at
    128 prompt tokens, 13 at 1536, on an M4).
 2. **Cut per-step Python overhead in decode.** Profile one decode step
    (`prepare_decode`, context setup, sampler, `.tolist()` syncs) and remove
@@ -20,8 +20,8 @@ item when it's done; its record is the PR and the benchmark row.
 ## Throughput
 
 4. **Correct batched serving.** Batched prefill samples every sequence;
-   per-sequence sampling params in the engine sampler; MPS/CPU attention
-   reads prefix-cached blocks. Then let the server batch concurrent requests
+   per-sequence sampling params in the engine sampler; a fully cached prompt
+   keeps one token to prefill. Then let the server batch concurrent requests
    and keep the prefix cache across requests.
 5. **Continuous batching with mixed prefill/decode steps** and chunked
    prefill, so a long prompt doesn't stall running decodes.
