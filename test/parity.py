@@ -91,6 +91,9 @@ def build_cases(tokenizer):
         # Two tokens past the boundary ensure a decode step reads the new
         # block, rather than merely writing the last slot of the old one.
         minimum = BLOCK_SIZE - length + 2 if length < BLOCK_SIZE else 1
+        if length > 1024:
+            # Prefill emits the first token; require a long-history decode step.
+            minimum = 2
         cases.append(Case(name, prefix_ids + inventory[:budget] + suffix_ids, minimum, items[0]))
     return cases
 

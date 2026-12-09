@@ -36,6 +36,25 @@ class BoundaryCoverage(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("ended before the required cache-boundary coverage", output)
 
+    def test_long_history_requires_a_decode_token(self):
+        class Tokenizer:
+            def encode(self, text, *, add_special_tokens=False):
+                return list(text.encode())
+
+        def prompt(tokenizer, text, tokenize=True):
+            return tokenizer.encode(text) if tokenize else text
+
+        with patch.object(parity, "native_prompt", side_effect=prompt):
+            [case] = [c for c in parity.build_cases(Tokenizer()) if len(c.prompt_ids) == 1300]
+
+        # An identical EOS from the prefill step provides no decode evidence.
+        one_token = parity.compare_case(case, [0], [0], min_match=1)
+        self.assertFalse(one_token["coverage"])
+        self.assertFalse(one_token["passed"])
+        two_tokens = parity.compare_case(case, [4, 0], [4, 0], min_match=1)
+        self.assertTrue(two_tokens["coverage"])
+        self.assertTrue(two_tokens["passed"])
+
     def test_lowered_match_threshold_still_checks_the_new_block(self):
         code, _ = self.run_case([4] * 7 + [9], [4] * 8, min_match=1)
         self.assertEqual(code, 1)

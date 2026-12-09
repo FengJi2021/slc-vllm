@@ -27,10 +27,11 @@ freed before HF loads, so both fit on a 16 GB machine. The first 16 tokens must
 match; later ones may differ where bf16 rounding decides between two candidates.
 
 Three inventory-recall prompts cover a decode page crossing, multi-page
-prefill, and a history above 1,024 tokens. All their tokens must match even
-with `--min-match`. Both completions must repeat the first
-inventory item; otherwise the case fails, because a corrupt first block could
-go unnoticed.
+prefill, and a history above 1,024 tokens. The last case requires at least
+two generated tokens so it includes a decode step, not just prefill. All
+their tokens must match even with `--min-match`. Both completions must repeat
+the first inventory item; otherwise the case fails, because a corrupt first
+block could go unnoticed.
 
 | Option | What it checks |
 | --- | --- |
