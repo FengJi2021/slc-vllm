@@ -43,6 +43,11 @@ else into its output.**
   `F.scaled_dot_product_attention`.
 - Seen 1× (2026-12-04).
 
+**Use an explicit missing-value check for token IDs.**
+- The EOS config fallback treated scalar ID `0` as absent while accepting
+  `[0]` (PR #8 review). Test both forms and fall back only on `None`.
+- Seen 1× (2026-12-09).
+
 ## Cache coverage
 
 **A paged-cache correctness gate must cross a block boundary.**
@@ -65,14 +70,31 @@ else into its output.**
 
 **A path that runs one sequence correctly isn't correct for a batch until a
 batch is tested.**
-- Multi-sequence prefill samples only the last position of the flattened
-  batch; the built-in `Sampler` applies one temperature to the whole batch
-  (`dvllm/server/worker.py` docstring). Until PR #5, non-CUDA prefill also
-  ignored prefix-cached blocks. The server serializes requests to stay
-  correct.
+- Multi-sequence prefill used to sample only the last position of the
+  flattened batch, the built-in `Sampler` applied one temperature to the whole
+  batch, and the non-CUDA prefill attention ignored prefix-cached blocks. The
+  server served one request at a time until those were fixed.
 - Test batch sizes 1 and >1, with different prompt lengths and sampling
   settings per sequence, and a shared prefix.
 - Seen 1×.
+
+**Publish reusable prefix pages only after their KV is computed.**
+- Allocating a full block used to publish its hash before prefill ran. A
+  second arrival in the same batch could then read unwritten KV; chunking
+  made the uncomputed interval span multiple steps. Publish full computed
+  pages in postprocess, keep partial pages private, and leave a final query
+  for logits even when an entire prompt matches. The deterministic batching
+  tests check simultaneous prefixes and publication after a partial prefill.
+- Seen 1× (2026-12-03).
+
+**Compare logits in float32 before calling a bf16 token mismatch a bug, or
+rounding.**
+- Chunked and batched MPS runs picked different tokens than the serial run on
+  one prompt. Following the same tokens in every mode, the float32 logits
+  agreed with Hugging Face to 1e-4 and the choices were identical. In bf16 the
+  serial run also changed tokens, only where the top two candidates were about
+  0.1 apart.
+- Seen 1× (2026-12-03).
 
 ## Memory
 
@@ -80,7 +102,9 @@ batch is tested.**
 - Warmup with the CUDA-sized batch ran out of memory on MPS (964ac08); MPS
   now warms up with one sequence of at most 256 tokens
   (`RunModel.warmup_model`).
-- Seen 1×.
+- The same batch took over 3 minutes on a CPU-only machine and timed out
+  PR #8's CI. A Mac with a GPU hid it. CPU now warms up like MPS.
+- Seen 2× (latest 2026-12-04).
 
 ## Performance
 

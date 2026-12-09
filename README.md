@@ -69,7 +69,11 @@ machines or Docker containers can connect. Startup takes about 10 s for the
 | `--served-model-name` | model dir name | Model id returned by `/v1/models` |
 | `--device` | `auto` | `auto`, `cuda`, `mps` or `cpu` |
 | `--max-model-len` | engine default | Max prompt + completion tokens (MPS caps it at 2048) |
-| `--kv-blocks` | enough for one full context | KV cache blocks (256 tokens each) |
+| `--kv-blocks` | one full context per active request | KV cache blocks (256 tokens each) |
+| `--max-active-requests` | `1` | Requests batched together; 1 serves them one at a time |
+| `--max-queued-requests` | `128` | Waiting requests; a full queue returns HTTP 503 |
+| `--prefill-chunk-size` | `0` (whole prompt) | Most prompt tokens per request per step, so a long prompt doesn't stall other streams |
+| `--enable-prefix-cache` | off | Reuse computed 256-token blocks shared by prompts |
 | `--default-max-tokens` | `1024` | Completion limit when a request sets none |
 | `--api-key` | none (env `SLC_API_KEY`) | Require `Authorization: Bearer <key>` |
 | `--log-level` | `info` | Each request logs its queue time, TTFT and decode tok/s |
@@ -204,13 +208,12 @@ litellm.completion(
 
 ## Limitations
 
-- **One request at a time.** The engine's batched path isn't correct for
-  serving yet: multi-sequence prefill samples only one token, and the built-in
-  sampler applies one temperature to the whole batch. The server therefore runs one
-  sequence at a time on a dedicated worker thread. Concurrent requests wait
-  in a FIFO queue and don't fail, so total throughput does not grow with
-  concurrency. The server also clears prefix-cache hashes before each
-  request, so a shared system prompt is computed again every time.
+- **One request at a time by default.** `--max-active-requests N` opts into
+  continuous batching: up to N requests share each engine step, and later
+  arrivals queue. Batched, chunked and prefix-reuse output matches Hugging
+  Face for Qwen3-0.6B on CPU and MPS. Other models and CUDA have not been run
+  batched. In bf16, near-tied tokens can resolve differently in a batch than
+  alone, so greedy output isn't always byte-identical.
 - **Context length**: 2048 tokens on MPS (prompt + completion). Longer
   prompts get a `400 context_length_exceeded` error. A larger `max_tokens` is
   reduced to fit.
@@ -219,11 +222,8 @@ litellm.completion(
   Desktop, OrbStack, Colima) have no Metal access, so inside a container the
   engine would fall back to CPU. Run the server on the host and connect from
   the container.
-- **Prefill is slow on MPS/CPU.** The fallback attention writes the KV cache
-  token by token in Python, so TTFT grows with prompt length. Rough numbers on
-  a Mac mini M4 (16 GB) with Qwen3-0.6B at concurrency 1: TTFT about 0.1–0.3 s
-  for short prompts and about 3.8 s for a 1.5k-token prompt; decode about
-  21–24 tokens/s.
+- **Decode slows as context grows on MPS/CPU**, because each step reads the
+  full history. See [benchmarks](docs/benchmarks.md) for current numbers.
 - Not implemented: `n > 1`, `logprobs`, `seed`, `response_format`/JSON mode,
   `/v1/completions`, and `/v1/embeddings`.
 
@@ -273,10 +273,8 @@ uv run python test/benchmark.py                 # batch size 1 on auto device
 uv run python test/benchmark.py --device mps --trials 3 --max-tokens 128
 ```
 
-Larger batches can be requested with `--batch-sizes`, but their output is
-not validated and known batching bugs apply. Such rows are labelled
-`UNVALIDATED` and must not be used as serving-throughput claims. Prefix-cache
-hashes are cleared between trials. On MPS the default KV cache reserves only
+`--batch-sizes 1,2,4` measures batches of identical prompts; decode tok/s is
+the total across the batch. Prefix-cache hashes are cleared between trials. On MPS the default KV cache reserves only
 a few blocks; `--kv-blocks` raises that budget when testing larger inputs.
 
 ### Debugging

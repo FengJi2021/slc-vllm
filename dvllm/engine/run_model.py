@@ -5,7 +5,7 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
 from dvllm.config import Config
-from dvllm.models.qwen3_v2 import Qwen3ForCausalLM_V2
+from dvllm.utils.model_registry import create_model
 from dvllm.utils.context import set_context, get_context, reset_context
 from dvllm.utils.loader import load_model
 from dvllm.layers.sampler import Sampler
@@ -51,60 +51,65 @@ class RunModel:
         # 3. 保存默认 dtype / device
         # ------------------------
         default_dtype = torch.get_default_dtype()
-        torch.set_default_dtype(hf_config.torch_dtype)
-        if self.device.type == "cuda":
-            torch.set_default_device("cuda")
-        elif self.device.type == "mps":
-            torch.set_default_device("mps")
-        else:
-            torch.set_default_device("cpu")
-
-        # ------------------------
-        # 4. 构建模型并加载权重
-        # ------------------------
-        self.model = Qwen3ForCausalLM_V2(hf_config).to(self.device)
-        load_model(self.model, config.model, device=self.device)
-
-        # 如果用户通过环境变量要求某些层开启 debug 打点（用于逐层对比）
-        # 格式: DV_DEBUG_LAYERS="25,26,27" 或者 "25-27"
+        default_device = torch.get_default_device()
         try:
-            import os
+            torch.set_default_dtype(hf_config.torch_dtype)
+            if self.device.type == "cuda":
+                torch.set_default_device("cuda")
+            elif self.device.type == "mps":
+                torch.set_default_device("mps")
+            else:
+                torch.set_default_device("cpu")
 
-            dbg = os.environ.get("DV_DEBUG_LAYERS", None)
-            if dbg:
-                ids = []
-                for part in dbg.split(","):
-                    part = part.strip()
-                    if "-" in part:
-                        a, b = part.split("-", 1)
-                        ids.extend(list(range(int(a), int(b) + 1)))
-                    else:
-                        ids.append(int(part))
-                # 将对应层的 debug 打开
-                for i in ids:
-                    if 0 <= i < len(self.model.layers):
-                        try:
-                            self.model.layers[i].debug = True
-                            logging.info(f"Enabled DEBUG on layer {i}")
-                        except Exception:
-                            logger.exception(f"Failed to enable debug on layer {i}")
-        except Exception:
-            logger.exception("Error while parsing DV_DEBUG_LAYERS")
+            # ------------------------
+            # 4. 构建模型并加载权重
+            # ------------------------
+            self.model = create_model(hf_config).to(self.device)
+            if not getattr(self.model, "supports_cuda_graphs", True):
+                self.enforce_eager = True
+            load_model(self.model, config.model, device=self.device)
 
-        # ------------------------
-        # 5. 采样器 & KV cache & cudagraph
-        # ------------------------
-        self.sampler = Sampler()
-        self.warmup_model()
+            # 如果用户通过环境变量要求某些层开启 debug 打点（用于逐层对比）
+            # 格式: DV_DEBUG_LAYERS="25,26,27" 或者 "25-27"
+            try:
+                import os
 
-        self.allocate_kv_cache()
+                dbg = os.environ.get("DV_DEBUG_LAYERS", None)
+                if dbg:
+                    ids = []
+                    for part in dbg.split(","):
+                        part = part.strip()
+                        if "-" in part:
+                            a, b = part.split("-", 1)
+                            ids.extend(list(range(int(a), int(b) + 1)))
+                        else:
+                            ids.append(int(part))
+                    # 将对应层的 debug 打开
+                    for i in ids:
+                        if 0 <= i < len(self.model.layers):
+                            try:
+                                self.model.layers[i].debug = True
+                                logging.info(f"Enabled DEBUG on layer {i}")
+                            except Exception:
+                                logger.exception(f"Failed to enable debug on layer {i}")
+            except Exception:
+                logger.exception("Error while parsing DV_DEBUG_LAYERS")
 
-        if not self.enforce_eager and self.device.type == "cuda":
-            self.capture_cudagraph()
+            # ------------------------
+            # 5. 采样器 & KV cache & cudagraph
+            # ------------------------
+            self.sampler = Sampler()
+            self.warmup_model()
 
-        # 恢复默认 dtype / device 在初始化完成后 “清理现场”，恢复 PyTorch 默认状态，防止副作用。
-        torch.set_default_device("cpu")
-        torch.set_default_dtype(default_dtype)
+            self.allocate_kv_cache()
+
+            if not self.enforce_eager and self.device.type == "cuda":
+                self.capture_cudagraph()
+
+        finally:
+            # Failed warmup/cache allocation must restore caller defaults too.
+            torch.set_default_device(default_device)
+            torch.set_default_dtype(default_dtype)
 
         # ------------------------
         # 6. 多卡共享内存逻辑，仅在 CUDA 下启用
@@ -134,11 +139,10 @@ class RunModel:
                     self.shm.unlink()
                 except Exception:
                     pass
-        if not self.enforce_eager:
-            del self.graphs
-            del self.graph_pool
+        self.__dict__.pop("graphs", None)
+        self.__dict__.pop("graph_pool", None)
 
-        if torch.cuda.is_available():
+        if self.device.type == "cuda":
             torch.cuda.synchronize()
 
         try:
@@ -177,34 +181,20 @@ class RunModel:
         return method(*args)
 
     def warmup_model(self):
-        # 1. 自动选择设备
-        if torch.backends.mps.is_available():
-            device = "mps"
-        elif torch.cuda.is_available():
-            device = "cuda"
-        else:
-            device = "cpu"
-
-        # 2. 清理 CUDA 内存（MPS/CPU 跳过）
+        device = self.device.type
         if device == "cuda":
             torch.cuda.empty_cache()
             torch.cuda.reset_peak_memory_stats()
-
-        # 3. 准备 warmup 序列
-        max_num_batched_tokens = self.config.max_num_batched_tokens
-        max_model_len = self.config.max_model_len
-
-        # 对于 MPS，使用较小的 warmup batch 以避免内存溢出
-        if device == "mps":
-            num_seqs = min(1, self.config.max_num_seqs)  # 只用 1 个序列做 warmup
-            warmup_seq_len = min(256, max_model_len)  # 限制序列长度
-        else:
-            # FIX OOM on cuda
-            safe_warmup_len = min(512, max_model_len)
-            num_seqs = min(
-                max_num_batched_tokens // safe_warmup_len, self.config.max_num_seqs
-            )
-            warmup_seq_len = safe_warmup_len
+        # Only CUDA sizes its KV cache from the warmup's peak memory, so only it
+        # needs a full batch. On a CPU that batch took minutes.
+        full_batch = device == "cuda"
+        max_tokens = self.config.max_num_batched_tokens
+        warmup_seq_len = min(
+            512 if full_batch else 256, self.config.max_model_len, max_tokens
+        )
+        num_seqs = 1
+        if full_batch:
+            num_seqs = min(max_tokens // warmup_seq_len, self.config.max_num_seqs)
 
         seqs = [Sequence(token_ids=[0] * warmup_seq_len) for _ in range(num_seqs)]
 
@@ -250,7 +240,9 @@ class RunModel:
             # Only reserve additional transient memory above live allocations;
             # an allocator-stat discrepancy must not increase the cache budget.
             transient = max(0, peak - current)
-            available = int(total * config.gpu_memory_utilization - used - safety_buffer - transient)
+            available = int(
+                total * config.gpu_memory_utilization - used - safety_buffer - transient
+            )
             config.num_kvcache_blocks = available // block_bytes
             if config.num_kvcache_blocks < 1:
                 raise RuntimeError(
@@ -331,8 +323,9 @@ class RunModel:
         block_tables = None
 
         for seq in seqs:
-            seqlen = len(seq)
-            input_ids.extend(seq[seq.num_cached_tokens :])
+            count = seq.num_scheduled_tokens or (len(seq) - seq.num_cached_tokens)
+            seqlen = seq.num_cached_tokens + count
+            input_ids.extend(seq[seq.num_cached_tokens : seqlen])
             positions.extend(list(range(seq.num_cached_tokens, seqlen)))
             seqlen_q = seqlen - seq.num_cached_tokens
             seqlen_k = seqlen
@@ -343,14 +336,14 @@ class RunModel:
 
             if not seq.block_table:  # warmup
                 continue
-            for i in range(seq.num_cached_blocks, seq.num_blocks):
-                start = seq.block_table[i] * self.block_size
-                if i != seq.num_blocks - 1:
-                    end = start + self.block_size
-                else:
-                    end = start + seq.last_block_num_tokens
-                slot_mapping.extend(list(range(start, end)))
-        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
+            for position in range(seq.num_cached_tokens, seqlen):
+                block_id = seq.block_table[position // self.block_size]
+                slot_mapping.append(
+                    block_id * self.block_size + position % self.block_size
+                )
+        if cu_seqlens_k[-1] > cu_seqlens_q[-1]:
+            # Only a suffix reads cached pages. Fresh prefills keep the plain
+            # flash-attn path, which older versions need (no paged prefill).
             block_tables = self.prepare_block_tables(seqs)
 
         cu_seqlens_q_host = tuple(cu_seqlens_q)
@@ -459,9 +452,11 @@ class RunModel:
             or input_ids.size(0) > 512
             or device_type != "cuda"
         ):
-            return self.model.compute_logits(
-                self.model(input_ids, positions, dump_path=dump_path)
-            )
+            hidden = self.model(input_ids, positions, dump_path=dump_path)
+            if is_prefill:
+                indices = (get_context().cu_seqlens_q[1:] - 1).long()
+                return self.model.compute_logits(hidden, indices=indices)
+            return self.model.compute_logits(hidden, all_tokens=True)
 
         # 只有 CUDA 才走 cudagraph
         bs = input_ids.size(0)
@@ -484,115 +479,45 @@ class RunModel:
         graph.replay()
 
         # 返回 logits
-        return self.model.compute_logits(graph_vars["outputs"][:bs])
+        return self.model.compute_logits(graph_vars["outputs"][:bs], all_tokens=True)
 
-    def run(
-        self, seqs: list[Sequence], is_prefill: bool, dump_path: str = None
-    ) -> list[int]:
-
-        if not hasattr(self, "device"):
-            if torch.backends.mps.is_available():
-                logger.info("Using MPS device")
-                self.device = torch.device("mps")
-            elif torch.cuda.is_available():
-                logger.info(f"Using CUDA device")
-                self.device = torch.device("cuda")
-            else:
-                logger.info("Using CPU device")
-                self.device = torch.device("cpu")
-
-        # 2. 批量生成 input_ids / positions
-        # 注意：prepare_prefill / prepare_decode 可能期望 token_ids
-        result = self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
-        if result is None:
-            raise RuntimeError(
-                "prepare_prefill / prepare_decode returned None, check input seqs"
+    @torch.inference_mode()
+    def run(self, seqs: list[Sequence], is_prefill: bool, dump_path=None):
+        if not seqs:
+            return []
+        try:
+            inputs, positions = (
+                self.prepare_prefill(seqs) if is_prefill else self.prepare_decode(seqs)
             )
-
-        input_ids, positions = result
-
-        # 3. 放到目标 device
-        input_ids = input_ids.to(self.device)
-        positions = positions.to(self.device)
-
-        # 3. 生成采样用的 temperatures
-        temperatures = self.prepare_sample(seqs) if self.rank == 0 else None
-
-        # 4. 运行模型
-        logits = self.run_model(input_ids, positions, is_prefill, dump_path=dump_path)
-
-        # DEBUG: 检查 logits 是否为 None 或包含 NaN
-        if logits is None:
-            logger.error("ERROR: logits is None! Model inference failed.")
-            token_ids = [0] * len(seqs)  # fallback
+            logits = self.run_model(inputs, positions, is_prefill, dump_path=dump_path)
+            if logits is None or logits.ndim != 2 or logits.shape[0] != len(seqs):
+                raise RuntimeError(
+                    "model must return one next-token logit row per sequence"
+                )
+            if not torch.isfinite(logits).all():
+                raise RuntimeError("model produced nonfinite logits")
+            if self.rank != 0:
+                return None
+            ready = [
+                i
+                for i, seq in enumerate(seqs)
+                if not is_prefill
+                or seq.num_cached_tokens
+                + (seq.num_scheduled_tokens or len(seq) - seq.num_cached_tokens)
+                == len(seq)
+            ]
+            result = [None] * len(seqs)
+            if ready:
+                tokens = self.sampler(
+                    logits[ready], seqs=[seqs[i] for i in ready]
+                ).tolist()
+                if len(tokens) != len(ready):
+                    raise RuntimeError("sampler omitted a sequence")
+                for i, token in zip(ready, tokens):
+                    result[i] = token
+            return result
+        finally:
             reset_context()
-            return token_ids
-
-        logger.debug(
-            f"logits shape: {logits.shape}, dtype: {logits.dtype}, device: {logits.device}"
-        )
-        logger.debug(
-            f"logits stats: min={logits.min()}, max={logits.max()}, mean={logits.mean()}"
-        )
-
-        if torch.isnan(logits).any():
-            logger.error("ERROR: logits contain NaN! Model computation failed.")
-            token_ids = [0] * len(seqs)  # fallback
-            reset_context()
-            return token_ids
-
-        if torch.isinf(logits).any():
-            logger.error("ERROR: logits contain Inf! Model computation failed.")
-            token_ids = [0] * len(seqs)  # fallback
-            reset_context()
-            return token_ids
-
-        # 5. 使用采样器生成 token_ids
-        # sampler 返回 [B, L] 张量（每个序列的每个位置一个 token）
-        # 我们只取最后一个位置的 token 作为这一步的新生成 token
-        token_ids = None
-        if self.rank == 0:
-            # 如果用户请求了详细 debug（通过 DV_DEBUG_LAYERS 环境变量），打印 logits 的 topk / argmax 信息
-            try:
-                import os
-
-                if os.environ.get("DV_DEBUG_LAYERS", None):
-                    last_logits = logits[:, -1, :]
-                    topk_vals, topk_idx = last_logits.topk(8, dim=-1)
-                    # 打印第一条序列的 topk
-                    logger.info(
-                        f"[LOGITS-DEBUG] last step topk values (first seq): {topk_vals[0].tolist()}"
-                    )
-                    logger.info(
-                        f"[LOGITS-DEBUG] last step topk idx   (first seq): {topk_idx[0].tolist()}"
-                    )
-                    logger.info(
-                        f"[LOGITS-DEBUG] argmax (first seq): {last_logits[0].argmax().item()}, max={last_logits[0].max().item()}"
-                    )
-            except Exception:
-                logger.exception("Failed to print logits debug info")
-
-            sampled_tensor = self.sampler(logits, temperatures)
-            logger.debug(
-                f"Sampler output shape: {sampled_tensor.shape}, dtype: {sampled_tensor.dtype}"
-            )
-
-            # sampled_tensor is [B, L]. With the flattened (B=1) layout:
-            #   - prefill: L collapsed to 1 -> one token for the (single) seq
-            #   - decode : L == num_seqs, one token per sequence along L
-            # Flatten to a 1-D list of tokens, one per scheduled sequence.
-            flat = sampled_tensor.reshape(-1)
-            n = len(seqs)
-            if flat.numel() >= n:
-                token_ids = flat[-n:].tolist()
-            else:
-                token_ids = flat.tolist()
-            logger.debug(f"Final token_ids: {token_ids}")
-
-        # 6. 清理上下文
-        reset_context()
-
-        return token_ids
 
     @torch.inference_mode()
     def capture_cudagraph(self):
