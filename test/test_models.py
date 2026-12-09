@@ -259,8 +259,8 @@ class ModelParity(unittest.TestCase):
 
 
 class StrictLoading(unittest.TestCase):
-    def checkpoint(self, directory):
-        config = Qwen2Config(
+    def checkpoint(self, directory, config_type=Qwen2Config):
+        config = config_type(
             vocab_size=32,
             hidden_size=16,
             intermediate_size=32,
@@ -363,17 +363,39 @@ class StrictLoading(unittest.TestCase):
                     with self.assertRaisesRegex(ValueError, "inside the checkpoint"):
                         load_model(create_model(config), snapshot)
 
-    def test_only_the_legacy_inv_freq_buffer_is_ignored(self):
+    def test_only_valid_legacy_llama_inv_freq_is_ignored(self):
+        legacy = "model.layers.0.self_attn.rotary_emb.inv_freq"
+        with tempfile.TemporaryDirectory() as directory:
+            config, weights = self.checkpoint(directory, LlamaConfig)
+            file = str(Path(directory) / "model.safetensors")
+            model = create_model(config)
+            derived = model.model.rotary_emb.inv_freq.clone()
+            # Older weights can store the floating-point buffer, but it does
+            # not replace the runtime model's config-derived frequencies.
+            save_file({**weights, legacy: derived.to(torch.float16)}, file)
+            load_model(model, directory)
+            torch.testing.assert_close(model.model.rotary_emb.inv_freq, derived)
+            for name, value, error in (
+                (legacy + "_extra", derived, "Unexpected"),
+                ("model.rotary_emb.inv_freq", derived, "Unexpected"),
+                (legacy.replace("layers.0", "layers.99"), derived, "Unexpected"),
+                (legacy.replace("layers.0", "layers.00"), derived, "Unexpected"),
+                (legacy, derived.unsqueeze(0), "shape mismatch"),
+                (legacy, derived.to(torch.int64), "non-floating"),
+            ):
+                with self.subTest(name=name, shape=value.shape, dtype=value.dtype):
+                    save_file({**weights, name: value}, file)
+                    with self.assertRaisesRegex(ValueError, error):
+                        load_model(create_model(config), directory)
+
+    def test_qwen2_rejects_legacy_llama_inv_freq(self):
         with tempfile.TemporaryDirectory() as directory:
             config, weights = self.checkpoint(directory)
             file = str(Path(directory) / "model.safetensors")
-            buffer = torch.ones(4)
-            legacy = "model.layers.0.self_attn.rotary_emb.inv_freq"
-            save_file({**weights, legacy: buffer}, file)
-            load_model(create_model(config), directory)
-            for name in (legacy + "_extra", "model.rotary_emb.inv_freq"):
-                with self.subTest(name=name):
-                    save_file({**weights, name: buffer}, file)
+            for layer, dtype in ((0, torch.float32), (99, torch.int64)):
+                name = f"model.layers.{layer}.self_attn.rotary_emb.inv_freq"
+                with self.subTest(name=name, dtype=dtype):
+                    save_file({**weights, name: torch.ones(4, dtype=dtype)}, file)
                     with self.assertRaisesRegex(ValueError, "Unexpected"):
                         load_model(create_model(config), directory)
 

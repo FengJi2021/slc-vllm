@@ -3,6 +3,9 @@
 Models are selected by HF `config.json`'s exact `model_type`, never by a
 checkpoint directory name. Use local, floating-point HF safetensors checkpoints
 with their tokenizer files, and `tensor_parallel_size=1`.
+Legacy Llama checkpoints may include per-layer rotary frequency buffers. The
+loader permits these only for existing layers, with the expected shape and a
+floating dtype; inference uses frequencies derived from the config instead.
 
 | Family | `model_type` | Implementation coverage | Checkpoint certification in this change |
 | --- | --- | --- | --- |

@@ -2,17 +2,12 @@
 
 import json
 import logging
-import re
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
-
-# Older Llama checkpoints save this buffer; the model derives it from the config.
-LEGACY_INV_FREQ = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
-
 
 def default_weight_loader(param, loaded_weight, shard_id=None):
     if shard_id is not None:
@@ -107,10 +102,18 @@ def load_model(model: torch.nn.Module, path: str, device: torch.device | None = 
     Qwen3's separate HF Q/K/V tensors copy directly into disjoint slices of
     its fused parameter, avoiding a full checkpoint dictionary or merged copy.
     The destination parameter determines device and dtype; callers place the
-    model before loading. No tensor is silently skipped, truncated or broadcast.
+    model before loading. Legacy Llama rotary buffers are validated but not copied:
+    the runtime derives those frequencies from the config.
     """
     files, weight_map = _checkpoint_files(path)
     targets, required = _targets(model)
+    legacy_shapes = {}
+    if getattr(getattr(model, "config", None), "model_type", None) == "llama":
+        shape = model.model.rotary_emb.inv_freq.shape
+        legacy_shapes = {
+            f"model.layers.{i}.self_attn.rotary_emb.inv_freq": shape
+            for i in range(len(model.model.layers))
+        }
     seen_names, covered = set(), set()
     manifest = []
     for file in files:
@@ -124,18 +127,21 @@ def load_model(model: torch.nn.Module, path: str, device: torch.device | None = 
                     raise ValueError(
                         f"Safetensors index disagrees with shard for {name}"
                     )
-                if LEGACY_INV_FREQ.fullmatch(name):
-                    continue
-                if name not in targets:
+                legacy = name in legacy_shapes
+                if legacy:
+                    expected = legacy_shapes[name]
+                elif name in targets:
+                    param, part, key = targets[name]
+                    expected = param.shape if part is None else param[part].shape
+                else:
                     raise ValueError(f"Unexpected checkpoint tensor: {name}")
-                param, part, key = targets[name]
-                expected = param.shape if part is None else param[part].shape
-                shape = tuple(handle.get_slice(name).get_shape())
+                tensor_slice = handle.get_slice(name)
+                shape = tuple(tensor_slice.get_shape())
                 if tuple(expected) != shape:
                     raise ValueError(
                         f"Weight shape mismatch for {name}: expected {tuple(expected)}, got {shape}"
                     )
-                if handle.get_slice(name).get_dtype() not in {
+                if tensor_slice.get_dtype() not in {
                     "F64",
                     "F32",
                     "F16",
@@ -144,8 +150,9 @@ def load_model(model: torch.nn.Module, path: str, device: torch.device | None = 
                     raise ValueError(
                         f"Unsupported non-floating checkpoint tensor: {name}"
                     )
-                covered.add(key)
-                entries.append(name)
+                if not legacy:
+                    covered.add(key)
+                    entries.append(name)
             manifest.append((file, entries))
     if weight_map is not None and set(weight_map) != seen_names:
         raise ValueError("Safetensors index references missing tensors")
