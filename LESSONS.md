@@ -39,6 +39,11 @@ else into its output.**
   `F.scaled_dot_product_attention`.
 - Seen 1× (2026-12-04).
 
+**Use an explicit missing-value check for token IDs.**
+- The EOS config fallback treated scalar ID `0` as absent while accepting
+  `[0]` (PR #8 review). Test both forms and fall back only on `None`.
+- Seen 1× (2026-12-09).
+
 ## Cache coverage
 
 **A paged-cache correctness gate must cross a block boundary.**

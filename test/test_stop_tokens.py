@@ -25,11 +25,11 @@ from dvllm import LLM, SParams
 from dvllm.server.app import create_app
 from dvllm.server.worker import EngineWorker
 
-EOS, END_OF_TURN = 1, 4
+PAD, EOS, END_OF_TURN = 0, 1, 4
 VOCAB = ["<pad>", "<eos>", "<bos>", "<unk>", "<end_of_turn>", "hello", "world"]
 
 
-def save_checkpoint(directory, config_eos, generation_eos):
+def save_checkpoint(directory, config_eos, generation_eos, emitted_token):
     config = Qwen2Config(
         vocab_size=len(VOCAB),
         hidden_size=16,
@@ -40,7 +40,7 @@ def save_checkpoint(directory, config_eos, generation_eos):
         tie_word_embeddings=True,
         max_position_embeddings=256,
         eos_token_id=config_eos,
-        pad_token_id=0,
+        pad_token_id=PAD,
         bos_token_id=2,
     )
     model = AutoModelForCausalLM.from_config(config).float()
@@ -51,7 +51,7 @@ def save_checkpoint(directory, config_eos, generation_eos):
         # The tied head ranks tokens by that same first embedding column.
         model.model.norm.weight.fill_(1.0)
         model.model.embed_tokens.weight[:, 0] = 1.0
-        model.model.embed_tokens.weight[END_OF_TURN, 0] = 2.0
+        model.model.embed_tokens.weight[emitted_token, 0] = 2.0
     model.save_pretrained(directory, safe_serialization=True)
     Path(directory, "generation_config.json").unlink(missing_ok=True)
     if generation_eos is not None:
@@ -91,16 +91,18 @@ async def chat(app, body):
 
 
 class StopTokens(unittest.TestCase):
-    def test_end_of_turn_stops_engine_and_server(self):
-        for source, config_eos, generation_eos in (
-            ("generation config", EOS, [EOS, END_OF_TURN]),
-            ("model config", [EOS, END_OF_TURN], None),
+    def test_configured_eos_stops_engine_and_server(self):
+        for source, config_eos, generation_eos, emitted_token in (
+            ("generation config", EOS, [EOS, END_OF_TURN], END_OF_TURN),
+            ("model config", [EOS, END_OF_TURN], None, END_OF_TURN),
+            ("generation config scalar zero", EOS, PAD, PAD),
+            ("generation config list with zero", EOS, [PAD], PAD),
         ):
             with (
                 self.subTest(source=source),
                 tempfile.TemporaryDirectory() as directory,
             ):
-                save_checkpoint(directory, config_eos, generation_eos)
+                save_checkpoint(directory, config_eos, generation_eos, emitted_token)
                 llm = LLM(
                     directory,
                     enforce_eager=True,
@@ -111,7 +113,7 @@ class StopTokens(unittest.TestCase):
                 )
                 sparams = SParams(temperature=1e-5, max_tokens=6)
                 [output] = llm.generate([[5, 6]], sparams, use_tqdm=False)
-                self.assertEqual(output["token_ids"], [END_OF_TURN])
+                self.assertEqual(output["token_ids"], [emitted_token])
 
                 app = create_app(EngineWorker(llm), "tiny", 256, 6)
                 body = {

@@ -11,7 +11,9 @@ Turns prompts into token sequences, one `step()` at a time. Source:
   `tensor_parallel_size > 1`) and the `Scheduler`. `step()` asks the
   scheduler for a batch, runs it, and hands the sampled tokens back.
   `generate()` loops `step()` until every sequence finishes. `LLM` in
-  [llm.py](../../dvllm/llm.py) is an alias.
+  [llm.py](../../dvllm/llm.py) is an alias. For stop tokens, it uses the
+  generation config's EOS ID or list when present (including scalar `0`),
+  otherwise the model config's EOS, and includes the tokenizer's EOS.
 - **`Sequence`** ([seq.py](../../dvllm/engine/seq.py)) holds the prompt and
   completion token ids, status (`WAITING`, `RUNNING`, `FINISHED`), its block
   table, and `num_cached_tokens` (prefix-cache hits).
