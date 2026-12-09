@@ -18,6 +18,7 @@ from transformers import (
     AutoConfig,
     AutoModelForCausalLM,
     Gemma3TextConfig,
+    GenerationConfig,
     LlamaConfig,
     Qwen2Config,
     Qwen3Config,
@@ -450,6 +451,7 @@ class StartupRestoration(unittest.TestCase):
             load_config.assert_not_called()
             get_context.assert_not_called()
             run_model.assert_not_called()
+
     def test_bad_architecture_and_missing_weights_restore_torch_defaults(self):
         from dvllm.engine.run_model import RunModel
 
@@ -472,6 +474,33 @@ class StartupRestoration(unittest.TestCase):
                     RunModel(config, 0, None)
                 self.assertEqual(torch.get_default_dtype(), original_dtype)
                 self.assertEqual(torch.get_default_device(), original_device)
+
+
+class GenerationEOS(unittest.TestCase):
+    def test_zero_generation_config_eos_stops_for_scalar_and_list(self):
+        from dvllm.engine.llm_engine import LLMEngine
+        from dvllm.sparams import SParams
+
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            patch("dvllm.engine.llm_engine.RunModel") as run_model,
+            patch("dvllm.engine.llm_engine.AutoTokenizer.from_pretrained") as load_tokenizer,
+            patch("dvllm.engine.llm_engine.atexit.register"),
+        ):
+            next(tiny_configs())[1].save_pretrained(directory)
+            load_tokenizer.return_value.eos_token_id = 2
+            run_model.return_value.call.return_value = [0]
+            for eos in (0, [0]):
+                with self.subTest(eos=eos):
+                    GenerationConfig(eos_token_id=eos).save_pretrained(directory)
+                    engine = LLMEngine(directory, device_type="cpu", num_kvcache_blocks=1)
+                    try:
+                        [output] = engine.generate(
+                            [[7]], SParams(max_tokens=3), use_tqdm=False
+                        )
+                        self.assertEqual(output["token_ids"], [0])
+                    finally:
+                        engine.exit()
 
 
 class Registry(unittest.TestCase):

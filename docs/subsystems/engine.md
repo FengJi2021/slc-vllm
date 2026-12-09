@@ -7,8 +7,8 @@ Turns prompts into token sequences, one `step()` at a time. Source:
 ## Parts
 
 - **`LLMEngine`** ([llm_engine.py](../../dvllm/engine/llm_engine.py)) builds
-  the `Config`, the tokenizer, the `RunModel` (rank 0, plus spawned ranks for
-  `tensor_parallel_size > 1`) and the `Scheduler`. `step()` asks the
+  the `Config`, the tokenizer, one `RunModel` and the `Scheduler`. Startup
+  rejects `tensor_parallel_size` other than 1. `step()` asks the
   scheduler for a batch, runs it, and hands the sampled tokens back.
   `generate()` loops `step()` until every sequence finishes. `LLM` in
   [llm.py](../../dvllm/llm.py) is an alias.
@@ -16,8 +16,6 @@ Turns prompts into token sequences, one `step()` at a time. Source:
   completion tokens, status, sampling parameters, its block table and the
   exact number of computed KV tokens (`num_cached_tokens`).
   `num_scheduled_tokens` is the query length for the current engine call.
-  Full token history survives serialization so a preempted TP sequence can
-  prefill its completion again.
 - **`Scheduler`** ([scheduler.py](../../dvllm/engine/scheduler.py)) bounds
   resident sequences by `max_num_seqs`, admits waiting requests each step,
   and returns homogeneous prefill or decode batches. `prefill_chunk_size=0`
@@ -53,8 +51,7 @@ runtime validation.
 Batching (`max_num_seqs`), chunked prefill (`prefill_chunk_size`) and prefix
 reuse (`enable_prefix_cache`) are off in the server by default. With
 Qwen3-0.6B on CPU and MPS, batches of 2 and 4, 31- and 257-token chunks, and
-prefix reuse match Hugging Face. Flash-attn and tensor parallel have no
-runtime check yet.
+prefix reuse match Hugging Face. Flash-attn has no runtime check yet.
 
 ## Verification
 

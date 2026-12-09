@@ -49,14 +49,13 @@ class LLMEngine:
         self.tokenizer = AutoTokenizer.from_pretrained(config.model, use_fast=True)
         eos = getattr(config.hf_config, "eos_token_id", None)
         try:
-            eos = (
-                GenerationConfig.from_pretrained(
-                    config.model, local_files_only=True
-                ).eos_token_id
-                or eos
-            )
+            generation_eos = GenerationConfig.from_pretrained(
+                config.model, local_files_only=True
+            ).eos_token_id
         except OSError:
-            pass
+            generation_eos = None
+        if generation_eos is not None:
+            eos = generation_eos
         eos_ids = eos if isinstance(eos, list) else [eos]
         config.eos = sorted(
             {i for i in [*eos_ids, self.tokenizer.eos_token_id] if isinstance(i, int)}
