@@ -61,6 +61,12 @@ else into its output.**
   misplaced prefill/decode writes against the unmodified implementation.
 - Seen 1× (2026-12-02).
 
+**Validate physical cache indices before using slices.**
+- Slice bounds clamp instead of consistently raising. PR #5 could silently
+  skip an out-of-range write; PR #9 could silently drop an earlier history
+  page. Test the first invalid index and negative entries in the used range.
+- Seen 2×.
+
 ## Batching
 
 **A path that runs one sequence correctly isn't correct for a batch until a

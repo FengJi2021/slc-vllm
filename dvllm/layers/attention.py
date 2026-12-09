@@ -190,10 +190,12 @@ class Attention(nn.Module):
         return history.unsqueeze(0)
 
     def _fallback_decode_attention(self, q, k_cache, v_cache, context):
-        # Input preparation supplies host metadata, or legacy callers copy once
-        # per Context, avoiding per-sequence synchronization in every layer.
+        # Decode input preparation leaves the block table on device; the
+        # Context copies it once and shares the validated runs across layers.
+        num_blocks = min(k_cache.size(0), v_cache.size(0))
+        histories = context.history_runs(k_cache.size(1), num_blocks)
         outs = []
-        for i, runs in enumerate(context.history_runs(k_cache.size(1))):
+        for i, runs in enumerate(histories):
             # Query heads that share a KV head become extra query rows of that
             # head. Decode has one token and no mask, so this equals repeating
             # the KV heads without copying the whole history per group.

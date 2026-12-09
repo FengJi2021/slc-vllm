@@ -27,10 +27,10 @@ over shared memory (`write_shm` / `loop`).
 
 `Context` may also receive the original host tuples as `cu_seqlens_q_host`,
 `cu_seqlens_k_host`, `context_lens_host`, `slot_mapping_host` and
-`block_tables_host`. Input
-preparation should supply these before converting its lists to device tensors.
-Fallback attention otherwise copies each needed metadata tensor once per
-context, then shares the host values and cache-write runs across layers.
+`block_tables_host`. Input preparation supplies host lengths and slots
+before making device tensors. Production fallback decode still copies the
+block table from device once per step; the context shares that host copy and
+the resulting cache runs across layers.
 Metadata and its tensors are immutable within a step; create a new context
 when lengths or mappings change. CUDA flash/Triton paths keep using device
 metadata, including graph capture.
@@ -68,7 +68,8 @@ layout is contiguous `[num_blocks, block_size, num_kv_heads, head_dim]`.
 
 Fallback decode reads each history as slices of neighbouring pages
 (`Context.history_runs`), because freed pages are reused in reverse order and
-a history is rarely one run. Query heads that share a KV head are passed to
+a history is rarely one run. Pages required by the history must be within
+both caches; unused padding entries do not count. Query heads that share a KV head are passed to
 SDPA as extra query rows, so KV heads are never repeated. This works only for
 a single unmasked token; prefill still repeats them.
 

@@ -145,6 +145,20 @@ class AttentionReference(unittest.TestCase):
                     actual, torch.cat(expected), atol=2e-6, rtol=2e-5
                 )
 
+    def test_decode_rejects_an_invalid_earlier_history_page(self):
+        q = self.rand(1, 4)
+        for k_pages, v_pages in ((2, 2), (3, 2), (2, 3)):
+            k_cache = torch.zeros(k_pages, 4, 2, 4, device=self.device)
+            v_cache = torch.zeros(v_pages, 4, 2, 4, device=self.device)
+            for page in (-1, 2):
+                with self.subTest(k_pages=k_pages, v_pages=v_pages, page=page):
+                    ctx = Context(
+                        context_lens=torch.tensor([5], device=self.device),
+                        block_tables=torch.tensor([[page, 0]], device=self.device),
+                    )
+                    with self.assertRaisesRegex(IndexError, "history page"):
+                        self.attn._fallback_decode_attention(q, k_cache, v_cache, ctx)
+
     def test_history_runs_merge_neighbouring_pages(self):
         ctx = Context(
             context_lens=torch.tensor([10, 5, 4, 0]),
@@ -153,7 +167,7 @@ class AttentionReference(unittest.TestCase):
             ),
         )
         self.assertEqual(
-            ctx.history_runs(4),
+            ctx.history_runs(4, 6),
             (((4, 12), (20, 22)), ((12, 16), (8, 9)), ((0, 4),), ((0, 0),)),
         )
 

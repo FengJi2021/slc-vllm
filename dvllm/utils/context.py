@@ -21,6 +21,7 @@ class Context:
     block_tables_host: tuple[list[int], ...] | None = None
     _write_runs: tuple | None = field(default=None, init=False, repr=False)
     _history_runs: tuple | None = field(default=None, init=False, repr=False)
+    _history_layout: tuple[int, int] | None = field(default=None, init=False, repr=False)
 
     def host_values(self, name):
         host_name = name + "_host"
@@ -63,19 +64,25 @@ class Context:
             self._write_runs = tuple(runs)
         return self._write_runs
 
-    def history_runs(self, block_size):
+    def history_runs(self, block_size, num_blocks):
         """Return each sequence's KV history as (first_slot, end_slot) slices.
 
         Neighbouring pages merge into one slice. Freed pages are reused in
         reverse order, so a history often needs several. Shared by all layers.
         """
-        if self._history_runs is None:
+        layout = (block_size, num_blocks)
+        if self._history_layout != layout:
             histories = []
             tables = self.host_values("block_tables")
             for table, length in zip(tables, self.host_values("context_lens")):
                 runs = []
                 for offset in range(0, length, block_size):
-                    start = table[offset // block_size] * block_size
+                    page = table[offset // block_size]
+                    # Slices can silently discard invalid pages. Check the pages
+                    # actually read, leaving unused -1 padding alone.
+                    if not 0 <= page < num_blocks:
+                        raise IndexError("block_tables references a history page outside the KV cache")
+                    start = page * block_size
                     end = start + min(block_size, length - offset)
                     if runs and runs[-1][1] == start:
                         runs[-1] = (runs[-1][0], end)
@@ -84,6 +91,7 @@ class Context:
                 # CUDA graph capture runs with empty histories; keep one slice.
                 histories.append(tuple(runs) or ((0, 0),))
             self._history_runs = tuple(histories)
+            self._history_layout = layout
         return self._history_runs
 
 
