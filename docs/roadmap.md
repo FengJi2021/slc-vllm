@@ -19,21 +19,18 @@ item when it's done; its record is the PR and the benchmark row.
 
 ## Throughput
 
-4. **Correct batched serving.** Batched prefill samples every sequence;
-   per-sequence sampling params in the engine sampler; a fully cached prompt
-   keeps one token to prefill. Then let the server batch concurrent requests
-   and keep the prefix cache across requests.
-5. **Continuous batching with mixed prefill/decode steps** and chunked
-   prefill, so a long prompt doesn't stall running decodes.
+4. **Run one batched decode instead of a loop.** MPS/CPU attention handles
+   each sequence separately, so four requests give about twice the tok/s of
+   one, not four times.
+5. **Turn batching on by default** in the server, once CUDA and a second model
+   family pass batched parity.
 
 ## Model coverage
 
-6. **Model dispatch on `model_type`** and a second architecture (e.g. Llama
-   or Qwen2.5), each with parity.
-7. **Larger Qwen3 sizes** (1.7B, 4B, 8B) on MPS within memory, then
+6. **Larger Qwen3 sizes** (4B, 8B) on MPS within memory, then
    quantized weights (int8 / int4) to reach the sizes mlx-lm runs.
 
 ## Infra
 
-8. A CUDA runner for parity and benchmarks on the flash-attn path.
-9. `black --check` in CI once the tree is formatted in one commit.
+7. A CUDA runner for parity and benchmarks on the flash-attn path.
+8. `black --check` in CI once the tree is formatted in one commit.

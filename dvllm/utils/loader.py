@@ -1,153 +1,187 @@
-# dvllm/utils/loader.py
+"""Strict, tensor-at-a-time safetensors loading for supported dense models."""
+
+import json
 import logging
-import os
-from glob import glob
+import re
+from pathlib import Path
+
 import torch
-from safetensors.torch import safe_open
+from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
 
+# Older Llama checkpoints save this buffer; the model derives it from the config.
+LEGACY_INV_FREQ = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
 
-def default_weight_loader(
-    param: torch.nn.Parameter, loaded_weight: torch.Tensor, shard_id=None
-):
-    """
-    默认权重加载函数
-    """
+
+def default_weight_loader(param, loaded_weight, shard_id=None):
     if shard_id is not None:
-        # 如果是 packed module 的分片（例如 gate_up_proj），取对应片
         loaded_weight = loaded_weight[shard_id]
-    param.data.copy_(loaded_weight)
+    if param.shape != loaded_weight.shape:
+        raise ValueError(
+            f"Weight shape mismatch: expected {tuple(param.shape)}, got {tuple(loaded_weight.shape)}"
+        )
+    with torch.no_grad():
+        param.copy_(loaded_weight)
+
+
+def _checkpoint_files(path):
+    root = Path(path).expanduser().resolve()
+    index = root / "model.safetensors.index.json"
+    weight_map = None
+    if index.exists():
+        weight_map = json.loads(index.read_text())["weight_map"]
+        # Hub snapshots link to blobs in the same repository's cache directory.
+        allowed_parents = {root}
+        if root.parent.name == "snapshots":
+            allowed_parents.add(root.parent.parent / "blobs")
+        files = []
+        for name in sorted(set(weight_map.values())):
+            file = root / name
+            if (
+                name in {"", ".", ".."}
+                or Path(name).name != name
+                or file.resolve().parent not in allowed_parents
+            ):
+                raise ValueError(
+                    "Safetensors index must name files in the checkpoint or its Hub cache blobs"
+                )
+            files.append(file)
+    else:
+        files = sorted(root.glob("*.safetensors"))
+    if not files:
+        raise ValueError(f"No safetensors checkpoint found in {root}")
+    for file in files:
+        if not file.is_file():
+            raise ValueError(f"Missing safetensors shard: {file.name}")
+    return files, weight_map
+
+
+def _targets(model):
+    """HF tensor name -> (parameter, destination slice, completeness key)."""
+    targets = {}
+    required = {}
+    legacy_qwen = hasattr(model.model, "final_norm")
+    for name, param in model.named_parameters():
+        if legacy_qwen:
+            hf_name = name.replace("model.final_norm.", "model.norm.")
+            if ".layers." in name:
+                prefix, suffix = name.rsplit(".", 2)[0], ".".join(
+                    name.rsplit(".", 2)[1:]
+                )
+                field, kind = suffix.split(".")
+                if field == "qkv_proj":
+                    layer = model.get_submodule(prefix)
+                    q_size = layer.num_heads * layer.head_dim
+                    kv_size = layer.num_kv_heads * layer.head_dim
+                    for projection, start, size in (
+                        ("q", 0, q_size),
+                        ("k", q_size, kv_size),
+                        ("v", q_size + kv_size, kv_size),
+                    ):
+                        key = (id(param), projection)
+                        targets[f"{prefix}.self_attn.{projection}_proj.{kind}"] = (
+                            param,
+                            slice(start, start + size),
+                            key,
+                        )
+                        required[key] = f"{name} ({projection})"
+                    continue
+                if field in {"attn_norm", "ffn_norm"}:
+                    field = {
+                        "attn_norm": "input_layernorm",
+                        "ffn_norm": "post_attention_layernorm",
+                    }[field]
+                elif field in {"o_proj", "q_norm", "k_norm"}:
+                    field = "self_attn." + field
+                elif field in {"gate_proj", "up_proj", "down_proj"}:
+                    field = "mlp." + field
+                hf_name = f"{prefix}.{field}.{kind}"
+        else:
+            hf_name = name
+        key = (id(param), None)
+        targets[hf_name] = (param, None, key)
+        required[key] = name
+    # HF normally omits the tied lm_head; either alias initializes that one
+    # parameter. If both are saved, verify that they agree rather than overwrite.
+    if model.lm_head.weight is model.model.embed_tokens.weight:
+        targets["lm_head.weight"] = targets["model.embed_tokens.weight"]
+    return targets, required
 
 
 def load_model(model: torch.nn.Module, path: str, device: torch.device | None = None):
+    """Validate complete names/shapes before copying, then stream one tensor.
+
+    Qwen3's separate HF Q/K/V tensors copy directly into disjoint slices of
+    its fused parameter, avoiding a full checkpoint dictionary or merged copy.
+    The destination parameter determines device and dtype; callers place the
+    model before loading. No tensor is silently skipped, truncated or broadcast.
     """
-    加载模型权重，兼容官方 HF Qwen3 权重
+    files, weight_map = _checkpoint_files(path)
+    targets, required = _targets(model)
+    seen_names, covered = set(), set()
+    manifest = []
+    for file in files:
+        with safe_open(file, framework="pt", device="cpu") as handle:
+            entries = []
+            for name in handle.keys():
+                if name in seen_names:
+                    raise ValueError(f"Duplicate checkpoint tensor: {name}")
+                seen_names.add(name)
+                if weight_map is not None and weight_map.get(name) != file.name:
+                    raise ValueError(
+                        f"Safetensors index disagrees with shard for {name}"
+                    )
+                if LEGACY_INV_FREQ.fullmatch(name):
+                    continue
+                if name not in targets:
+                    raise ValueError(f"Unexpected checkpoint tensor: {name}")
+                param, part, key = targets[name]
+                expected = param.shape if part is None else param[part].shape
+                shape = tuple(handle.get_slice(name).get_shape())
+                if tuple(expected) != shape:
+                    raise ValueError(
+                        f"Weight shape mismatch for {name}: expected {tuple(expected)}, got {shape}"
+                    )
+                if handle.get_slice(name).get_dtype() not in {
+                    "F64",
+                    "F32",
+                    "F16",
+                    "BF16",
+                }:
+                    raise ValueError(
+                        f"Unsupported non-floating checkpoint tensor: {name}"
+                    )
+                covered.add(key)
+                entries.append(name)
+            manifest.append((file, entries))
+    if weight_map is not None and set(weight_map) != seen_names:
+        raise ValueError("Safetensors index references missing tensors")
+    missing = [required[key] for key in required.keys() - covered]
+    if missing:
+        raise ValueError("Missing checkpoint tensors: " + ", ".join(sorted(missing)))
 
-    处理权重名称的不匹配：
-    - HF 权重中 q_proj, k_proj, v_proj 分开 -> 合并成 qkv_proj [q;k;v]
-    - HF 权重中 gate_proj, up_proj 分开 -> 保持分开
-    - HF 权重中 input_layernorm -> attn_norm
-    - HF 权重中 post_attention_layernorm -> ffn_norm
-    - HF 权重中 self_attn.* -> 去掉 self_attn 前缀
-    - HF 权重中 mlp.* -> 去掉 mlp 前缀
-    - 处理 embed_tokens: 模型中在 model.embed_tokens，权重文件中也在 model.embed_tokens
-    """
-    device = device or torch.device("cpu")
-    prefix = "model."  # HF 权重前缀
-
-    # 遍历 safetensors 文件，先加载所有权重到内存
-    all_weights = {}
-    for file in glob(os.path.join(path, "*.safetensors")):
-        with safe_open(file, framework="pt", device="cpu") as f:
-            for weight_name in f.keys():
-                all_weights[weight_name] = f.get_tensor(weight_name)
-
-    logger.info(f"[INFO] Loaded {len(all_weights)} weights from safetensors files")
-
-    # 第一步：处理合并的权重（qkv_proj）
-    # 权重文件中 q 被扩大了 2 倍（2048 vs 标准 1024）
-    # 直接合并完整的权重：q(2048) + k(1024) + v(1024) = 4096
-    # 模型在 forward 中会只取 q 的前 1024 维使用
-    weight_cache = {}
-    qkv_merged_count = 0
-    for weight_name in list(all_weights.keys()):
-        # 处理 qkv_proj 的合并
-        if weight_name.endswith(".self_attn.q_proj.weight"):
-            base_name = weight_name.replace(".q_proj.weight", "")
-            k_name = weight_name.replace(".q_proj.weight", ".k_proj.weight")
-            v_name = weight_name.replace(".q_proj.weight", ".v_proj.weight")
-
-            if k_name in all_weights and v_name in all_weights:
-                q = all_weights[weight_name]  # [2048, 1024]
-                k = all_weights[k_name]  # [1024, 1024]
-                v = all_weights[v_name]  # [1024, 1024]
-
-                # 合并完整的权重，不砍
-                qkv = torch.cat([q, k, v], dim=0)  # [4096, 1024]
-
-                # 替换为 qkv_proj
-                qkv_name = weight_name.replace(".q_proj.weight", ".qkv_proj.weight")
-                weight_cache[qkv_name] = qkv
-                logger.info(
-                    f"[OK] Merged {weight_name.replace('model.', '')} + k + v -> qkv_proj shape={qkv.shape}"
-                )
-                qkv_merged_count += 1
-
-                # 标记已处理
-                all_weights.pop(k_name, None)
-                all_weights.pop(v_name, None)
-                all_weights.pop(weight_name)
-
-    # 合并到总权重
-    all_weights.update(weight_cache)
-    logger.info(f"[INFO] Merged {qkv_merged_count} qkv projections")
-
-    # 第二步：加载权重到模型
-    loaded_count = 0
-    skipped_count = 0
-
-    for weight_name, weight_tensor in all_weights.items():
-        # 去掉 HF 前缀
-        if weight_name.startswith(prefix):
-            short_name = weight_name[len(prefix) :]
-        else:
-            short_name = weight_name
-
-        # 处理命名映射：HF 权重文件结构 -> 模型架构结构
-        mapped_name = short_name
-
-        # 处理 LayerNorm 命名
-        mapped_name = mapped_name.replace("input_layernorm", "attn_norm")
-        mapped_name = mapped_name.replace("post_attention_layernorm", "ffn_norm")
-
-        # 处理 self_attn -> 直接到层（但保留其他），例如 self_attn.q_proj -> q_proj
-        if ".self_attn." in mapped_name:
-            mapped_name = mapped_name.replace(".self_attn.", ".")
-
-        # 处理 mlp -> 直接到层
-        if ".mlp." in mapped_name:
-            mapped_name = mapped_name.replace(".mlp.", ".")
-
-        # 尝试从模型获取参数
-        try:
-            param = model.get_parameter(mapped_name)
-        except AttributeError:
-            skipped_count += 1
-            continue
-
-        weight_tensor_device = weight_tensor.to(device)
-        # 检查 shape 是否匹配
-        if param.shape != weight_tensor_device.shape:
-            # 尝试处理某些权重被扩大的情况
-            # o_proj: 权重 [out, 2*in] 但模型期望 [out, in]，只取前半部分
-            if (
-                "o_proj" in mapped_name
-                and weight_tensor_device.shape[1] == 2 * param.shape[1]
-            ):
-                weight_tensor_device = weight_tensor_device[:, : param.shape[1]]
-                logger.info(
-                    f"[OK] o_proj halved: {weight_tensor.shape} -> {weight_tensor_device.shape}"
-                )
-            # down_proj: 权重 [out, 2*in] 但模型期望 [out, in]，只取前半部分
-            elif (
-                "down_proj" in mapped_name
-                and weight_tensor_device.shape[1] == 2 * param.shape[1]
-            ):
-                weight_tensor_device = weight_tensor_device[:, : param.shape[1]]
-                logger.info(
-                    f"[OK] down_proj halved: {weight_tensor.shape} -> {weight_tensor_device.shape}"
-                )
-            else:
-                logger.warning(
-                    f"[WARN] shape mismatch for {mapped_name}, model: {param.shape}, weight: {weight_tensor_device.shape}, skip."
-                )
-                skipped_count += 1
-                continue
-
-        param.data.copy_(weight_tensor_device)
-        loaded_count += 1
-
+    loaded = set()
+    with torch.no_grad():
+        for file, entries in manifest:
+            with safe_open(file, framework="pt", device="cpu") as handle:
+                for name in entries:
+                    param, part, key = targets[name]
+                    target = param if part is None else param[part]
+                    weight = handle.get_tensor(name).to(
+                        device=target.device, dtype=target.dtype
+                    )
+                    if key in loaded:
+                        if not torch.equal(target, weight):
+                            raise ValueError(
+                                f"Conflicting tied checkpoint tensors for {name}"
+                            )
+                    else:
+                        target.copy_(weight)
+                        loaded.add(key)
+                    del weight
     logger.info(
-        f"[INFO] Successfully loaded {loaded_count} weights, skipped {skipped_count}"
+        "Loaded %d safetensors tensors; all %d parameter regions covered",
+        len(seen_names),
+        len(required),
     )

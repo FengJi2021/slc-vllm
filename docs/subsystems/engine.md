@@ -7,29 +7,33 @@ Turns prompts into token sequences, one `step()` at a time. Source:
 ## Parts
 
 - **`LLMEngine`** ([llm_engine.py](../../dvllm/engine/llm_engine.py)) builds
-  the `Config`, the tokenizer, the `RunModel` (rank 0, plus spawned ranks for
-  `tensor_parallel_size > 1`) and the `Scheduler`. `step()` asks the
+  the `Config`, the tokenizer, one `RunModel` and the `Scheduler`. Startup
+  rejects `tensor_parallel_size` other than 1. `step()` asks the
   scheduler for a batch, runs it, and hands the sampled tokens back.
   `generate()` loops `step()` until every sequence finishes. `LLM` in
-  [llm.py](../../dvllm/llm.py) is an alias.
-- **`Sequence`** ([seq.py](../../dvllm/engine/seq.py)) holds the prompt and
-  completion token ids, status (`WAITING`, `RUNNING`, `FINISHED`), its block
-  table, and `num_cached_tokens` (prefix-cache hits).
-- **`Scheduler`** ([scheduler.py](../../dvllm/engine/scheduler.py)) keeps
-  `waiting` and `running` deques. Each `schedule()` returns either a
-  **prefill** batch (new sequences from `waiting`, bounded by
-  `max_num_seqs`, `max_num_batched_tokens` and free blocks) or, if there is
-  none, a **decode** batch (one token for each running sequence). Prefill
-  and decode are never mixed in one step. When a decode can't get a block,
-  it preempts the newest running sequence back to the front of `waiting`
-  (its blocks are freed; it is prefilled again later).
+  [llm.py](../../dvllm/llm.py) is an alias. The generation config's EOS
+  ID or list (including scalar `0`) takes precedence over the model config's
+  EOS, and the tokenizer's EOS is also included.
+- **`Sequence`** ([seq.py](../../dvllm/engine/seq.py)) holds prompt and
+  completion tokens, status, sampling parameters, its block table and the
+  exact number of computed KV tokens (`num_cached_tokens`).
+  `num_scheduled_tokens` is the query length for the current engine call.
+- **`Scheduler`** ([scheduler.py](../../dvllm/engine/scheduler.py)) bounds
+  resident sequences by `max_num_seqs`, admits waiting requests each step,
+  and returns homogeneous prefill or decode batches. `prefill_chunk_size=0`
+  computes whole prompts; a positive value bounds each sequence's prefill
+  chunk. `max_num_batched_tokens` bounds total query tokens per call and may
+  be smaller than the model context. A ready decode batch runs after at
+  most one prefill batch. Partial prefills append no generated token.
+  A decode lacking a free page preempts a resident sequence, frees its
+  pages, and later recomputes its full history.
 - **`BlockManager`** ([block_manager.py](../../dvllm/engine/block_manager.py))
-  owns the paged KV cache's block ids (`kvcache_block_size`, 256 tokens,
-  must be a multiple of 256). A full block is keyed by an xxhash of its
-  tokens chained with the previous block's hash, so sequences sharing a
-  prefix share blocks (`ref_count`). `allocate` on prefill, `may_append` on
-  decode (a new block when the sequence crosses a block boundary; hashing
-  the block when it fills), `deallocate` on finish or preempt.
+  owns physical page ids and reference counts. Prefix reuse is opt-in via
+  `enable_prefix_cache=False` by default. Only computed full pages are
+  published after a successful step; simultaneous initial prefills have
+  distinct writable pages. Reuse always leaves a final query page to
+  compute next-token logits. Partial pages are never shared. Finish,
+  cancellation and model errors release pages through `Scheduler.abort`.
 
 ## KV cache sizing
 
@@ -44,16 +48,12 @@ than one block, startup reports an insufficient-memory error. The sizing
 arithmetic has mocked-memory tests; GPU allocation still needs CUDA
 runtime validation.
 
-## Known limits
+## Opt-in serving paths
 
-- Prefix-cache reuse is not a validated serving path on any device. MPS/CPU
-  prefill reads cached blocks, and CUDA prefill passes the paged cache to
-  flash-attn, but the CUDA call is checked only by mocks. A fully cached
-  prompt leaves no token to prefill and crashes. The server clears
-  `hash_to_block_id` before every request on all devices, so it does not
-  rely on prefix reuse.
-- Batched prefill samples one token for the whole batch
-  (see [Model execution](model-execution.md#sampling)).
+Batching (`max_num_seqs`), chunked prefill (`prefill_chunk_size`) and prefix
+reuse (`enable_prefix_cache`) are off in the server by default. With
+Qwen3-0.6B on CPU and MPS, batches of 2 and 4, 31- and 257-token chunks, and
+prefix reuse match Hugging Face. Flash-attn has no runtime check yet.
 
 ## Verification
 
@@ -70,4 +70,10 @@ physical pages and the last two/first two slots around a decode boundary.
 It catches misplaced writes even when the greedy answer is unchanged.
 `test/test_kv_cache.py` checks memory budgeting without GPU hardware. CI
 runs these unit tests before model parity. `test/benchmark.py` measures a
-single sequence by default; larger batches are labelled unvalidated.
+single sequence by default; `--batch-sizes` measures larger batches.
+
+`test/test_batching.py` checks mixed lengths, per-row sampling and penalties,
+partial prefills at noncontiguous page boundaries, continuous admission,
+EOS, preemption, prefix publication timing, cancellation, stop strings and
+batch failure recovery. These deterministic checks do not replace checkpoint
+parity on each device.

@@ -25,7 +25,8 @@ class Block:
 
 class BlockManager:
 
-    def __init__(self, num_blocks: int, block_size: int):
+    def __init__(self, num_blocks: int, block_size: int, enable_prefix_cache=False):
+        self.enable_prefix_cache = enable_prefix_cache
         self.block_size = block_size
         self.blocks: list[Block] = [Block(i) for i in range(num_blocks)]
         self.hash_to_block_id: dict[int, int] = dict()
@@ -43,6 +44,8 @@ class BlockManager:
     def _allocate_block(self, block_id: int) -> Block:
         block = self.blocks[block_id]
         assert block.ref_count == 0
+        if self.hash_to_block_id.get(block.hash) == block_id:
+            del self.hash_to_block_id[block.hash]
         block.reset()
         self.free_block_ids.remove(block_id)
         self.used_block_ids.add(block_id)
@@ -59,31 +62,42 @@ class BlockManager:
     def allocate(self, seq: Sequence):
         assert not seq.block_table
         h = -1
-        cache_miss = False
+        cache_miss = not self.enable_prefix_cache
         for i in range(seq.num_blocks):
-            token_ids = seq.block(i)
-            h = (
-                self.compute_hash(token_ids, h)
-                if len(token_ids) == self.block_size
-                else -1
-            )
+            tokens = seq.block(i)
+            h = self.compute_hash(tokens, h) if len(tokens) == self.block_size else -1
             block_id = self.hash_to_block_id.get(h, -1)
-            if block_id == -1 or self.blocks[block_id].token_ids != token_ids:
+            # Keep at least one query token to compute next-token logits. Only
+            # full, computed blocks are published, never partial writable pages.
+            if (i + 1) * self.block_size >= len(seq):
+                cache_miss = True
+            if block_id == -1 or self.blocks[block_id].token_ids != tokens:
                 cache_miss = True
             if cache_miss:
                 block_id = self.free_block_ids[0]
-                block = self._allocate_block(block_id)
+                self._allocate_block(block_id)
             else:
-                seq.num_cached_tokens += self.block_size
-                if block_id in self.used_block_ids:
-                    block = self.blocks[block_id]
+                block = self.blocks[block_id]
+                if block.ref_count:
                     block.ref_count += 1
                 else:
-                    block = self._allocate_block(block_id)
-            if h != -1:
-                block.update(h, token_ids)
-                self.hash_to_block_id[h] = block_id
+                    self.free_block_ids.remove(block_id)
+                    self.used_block_ids.add(block_id)
+                    block.ref_count = 1
+                seq.num_cached_tokens += self.block_size
             seq.block_table.append(block_id)
+
+    def mark_computed(self, seq: Sequence):
+        if not self.enable_prefix_cache:
+            return
+        prefix = -1
+        for i in range(seq.num_cached_tokens // self.block_size):
+            block = self.blocks[seq.block_table[i]]
+            tokens = seq.block(i)
+            h = self.compute_hash(tokens, prefix)
+            block.update(h, tokens)
+            self.hash_to_block_id[h] = block.block_id
+            prefix = h
 
     def deallocate(self, seq: Sequence):
         for block_id in reversed(seq.block_table):
@@ -92,25 +106,15 @@ class BlockManager:
             if block.ref_count == 0:
                 self._deallocate_block(block_id)
         seq.num_cached_tokens = 0
+        seq.num_scheduled_tokens = 0
         seq.block_table.clear()
 
     def can_append(self, seq: Sequence) -> bool:
-        return len(self.free_block_ids) >= (len(seq) % self.block_size == 1)
+        needed = seq.num_blocks - len(seq.block_table)
+        return len(self.free_block_ids) >= needed
 
     def may_append(self, seq: Sequence):
-        block_table = seq.block_table
-        last_block = self.blocks[block_table[-1]]
-        if len(seq) % self.block_size == 1:
-            assert last_block.hash != -1
+        while len(seq.block_table) < seq.num_blocks:
             block_id = self.free_block_ids[0]
             self._allocate_block(block_id)
-            block_table.append(block_id)
-        elif len(seq) % self.block_size == 0:
-            assert last_block.hash == -1
-            token_ids = seq.block(seq.num_blocks - 1)
-            prefix = self.blocks[block_table[-2]].hash if len(block_table) > 1 else -1
-            h = self.compute_hash(token_ids, prefix)
-            last_block.update(h, token_ids)
-            self.hash_to_block_id[h] = last_block.block_id
-        else:
-            assert last_block.hash == -1
+            seq.block_table.append(block_id)
