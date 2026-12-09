@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Greedy-decode parity against HF transformers, including paged-cache edges.
 
-The short prompts check ordinary generation. Two longer cases exercise a
-prefilled multi-block cache and decode crossing the first 256-token block
-boundary. A boundary case that ends before reaching the next block fails
-coverage rather than silently passing.
+The short prompts check ordinary generation. Longer cases exercise a
+prefilled multi-block cache, decode crossing the first 256-token block
+boundary, and a history past 1,024 tokens, where Metal attention has failed.
+A boundary case that ends before reaching the next block fails coverage
+rather than silently passing.
 
     uv run python test/parity.py --model ~/huggingface/Qwen3-0.6B --device cpu
 """
@@ -24,7 +25,7 @@ from dvllm.engine.seq import Sequence
 from dvllm.server.worker import RequestSampler, SamplingConfig
 
 BLOCK_SIZE = 256
-MAX_MODEL_LEN = 1024
+MAX_MODEL_LEN = 1536
 PROMPTS = [
     "What is the capital of France?",
     "List the first ten prime numbers.",
@@ -68,7 +69,8 @@ def build_cases(tokenizer):
         lines.append(f"Item {len(lines) + 1}: {rng.choice(colors)} {rng.choice(animals)}.\n")
         inventory = tokenizer.encode("".join(lines), add_special_tokens=False)
     for name, length in (("decode crosses first KV block (inventory recall)", 250),
-                         ("prefill spans four KV blocks (inventory recall)", 773)):
+                         ("prefill spans four KV blocks (inventory recall)", 773),
+                         ("history passes 1,024 tokens (inventory recall)", 1300)):
         budget = length - len(prefix_ids) - len(suffix_ids)
         if budget < 1:
             raise ValueError("chat template is too large for the cache-boundary cases")
@@ -80,13 +82,13 @@ def build_cases(tokenizer):
     return cases
 
 
-def reference(model_dir, prompt_ids, max_tokens, dtype):
-    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dtype)
+def reference(model_dir, prompt_ids, max_tokens, dtype, device="cpu"):
+    model = AutoModelForCausalLM.from_pretrained(model_dir, dtype=dtype).to(device)
     model.eval()
     out = []
     with torch.inference_mode():
         for ids in prompt_ids:
-            x = torch.tensor([ids])
+            x = torch.tensor([ids], device=device)
             y = model.generate(
                 x,
                 attention_mask=torch.ones_like(x),
@@ -127,6 +129,8 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", default="~/huggingface/Qwen3-0.6B")
     ap.add_argument("--device", default="cpu", choices=["cpu", "mps", "cuda"])
+    ap.add_argument("--reference-device", default="cpu", choices=["cpu", "mps", "cuda"],
+                    help="device for HF transformers; bf16 output can differ by device")
     ap.add_argument("--max-tokens", type=int, default=32)
     ap.add_argument("--min-match", type=int, default=16,
                     help="tokens that must match the reference exactly")
@@ -144,7 +148,7 @@ def main():
     prompt_ids = [c.prompt_ids for c in cases]
     got, llm = dvllm_greedy(model_dir, prompt_ids, args.max_tokens, args.device)
     dtype = llm.model_runner.model.lm_head.weight.dtype
-    want = reference(model_dir, prompt_ids, args.max_tokens, dtype)
+    want = reference(model_dir, prompt_ids, args.max_tokens, dtype, args.reference_device)
 
     failed = False
     for case, g, w in zip(cases, got, want, strict=True):
@@ -160,7 +164,7 @@ def main():
         if not ok:
             print(f"    dvllm: {tok.decode(g)!r}")
             print(f"    ref:   {tok.decode(w)!r}")
-    print(f"dtype={dtype} device={args.device}")
+    print(f"dtype={dtype} device={args.device} reference_device={args.reference_device}")
     sys.exit(1 if failed else 0)
 
 

@@ -10,7 +10,6 @@ MODEL_REGISTRY = {
     "qwen3": Qwen3ForCausalLM_V2,
     "qwen2": DenseForCausalLM,
     "llama": DenseForCausalLM,
-    "gemma3_text": DenseForCausalLM,
 }
 
 

@@ -35,9 +35,18 @@ else into its output.**
   history tokens can return garbage. Nearby code decides whether it shows: an
   unrelated change to the norms and rotary layers made a 1,047-token prompt
   fail every time. Parity stopped at 773 tokens and passed.
+- To reproduce on an M4: check out e1e2c88 (before the fix), set
+  `TORCH_COMPILE_DISABLE=1`, and greedily decode a 1,011-token item list that
+  ends "Repeat the first three items." on MPS. The text turns to garbage as
+  the history reaches 1,024 tokens. With compiled layers it stays correct.
 - Call `sdpa` in `dvllm/layers/attention.py`, which avoids that kernel, not
   `F.scaled_dot_product_attention`.
 - Seen 1× (2026-12-04).
+
+**Use an explicit missing-value check for token IDs.**
+- The EOS config fallback treated scalar ID `0` as absent while accepting
+  `[0]` (PR #8 review). Test both forms and fall back only on `None`.
+- Seen 1× (2026-12-09).
 
 ## Cache coverage
 
@@ -101,8 +110,8 @@ rounding.**
 
 **Profile a hot path at its real tensor sizes, then confirm end to end.**
 - PR #5 first replaced the per-token KV write with `index_copy_`. A toy-sized
-  microbenchmark showed 3.5x faster writes, but Qwen3-0.6B decoded 2-5x
-  slower: on MPS `index_copy_` rewrites the whole cache layer on each call.
+  microbenchmark showed 3.5x faster writes, but Qwen3-0.6B decoded several
+  times slower: on MPS `index_copy_` rewrites the whole cache layer on each call.
 - `test/profile_attention.py` now uses the real cache shape and dtype;
   `test/benchmark_latency.py` measures the full engine.
 - Seen 1× (2026-12-03).

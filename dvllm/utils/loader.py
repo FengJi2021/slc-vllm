@@ -2,12 +2,16 @@
 
 import json
 import logging
+import re
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 logger = logging.getLogger(__name__)
+
+# Older Llama checkpoints save this buffer; the model derives it from the config.
+LEGACY_INV_FREQ = re.compile(r"model\.layers\.\d+\.self_attn\.rotary_emb\.inv_freq")
 
 
 def default_weight_loader(param, loaded_weight, shard_id=None):
@@ -128,6 +132,8 @@ def load_model(model: torch.nn.Module, path: str, device: torch.device | None = 
                     raise ValueError(
                         f"Safetensors index disagrees with shard for {name}"
                     )
+                if LEGACY_INV_FREQ.fullmatch(name):
+                    continue
                 if name not in targets:
                     raise ValueError(f"Unexpected checkpoint tensor: {name}")
                 param, part, key = targets[name]
