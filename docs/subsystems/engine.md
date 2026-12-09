@@ -46,23 +46,23 @@ runtime validation.
 
 ## Known limits
 
-- Prefix-cache reuse is not a validated serving path on any device. The
-  MPS/CPU prefill attention ignores cached blocks. On CUDA, the flash-attn
-  prefill call supplies token-shaped K/V even when block tables are set;
-  its paged-cache inputs need validation on CUDA before correctness can be
-  claimed. The server clears `hash_to_block_id` before every request on
-  all devices, so it does not rely on prefix reuse.
+- Prefix-cache reuse is not a validated serving path on any device. MPS/CPU
+  prefill reads cached blocks, and CUDA prefill passes the paged cache to
+  flash-attn, but the CUDA call is checked only by mocks. A fully cached
+  prompt leaves no token to prefill and crashes. The server clears
+  `hash_to_block_id` before every request on all devices, so it does not
+  rely on prefix reuse.
 - Batched prefill samples one token for the whole batch
   (see [Model execution](model-execution.md#sampling)).
 
 ## Verification
 
 `test/parity.py` compares greedy tokens with HF transformers one sequence
-at a time, including 250-token and 773-token inventory-recall prompts.
+at a time, including 250-, 773- and 1,300-token inventory-recall prompts.
 Their answers depend on varied entries in the first block, so corrupting
 early cache contents cannot be hidden by an unrelated counting question.
-The shorter case requires decode across a block boundary; the longer one
-prefills four blocks. These cases do not validate batching or prefix reuse.
+The shortest requires decode across a block boundary, the next prefills four
+blocks, and the longest takes the history past 1,024 tokens. These cases do not validate batching or prefix reuse.
 
 Greedy tokens alone are not a complete cache-write check.
 `test/test_slot_mapping.py` verifies actual K/V storage in noncontiguous

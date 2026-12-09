@@ -353,6 +353,9 @@ class RunModel:
         if cu_seqlens_k[-1] > cu_seqlens_q[-1]:  # prefix cache
             block_tables = self.prepare_block_tables(seqs)
 
+        cu_seqlens_q_host = tuple(cu_seqlens_q)
+        cu_seqlens_k_host = tuple(cu_seqlens_k)
+        slot_mapping_host = tuple(slot_mapping)
         input_ids = torch.tensor(
             input_ids, dtype=torch.int64, pin_memory=pin_memory
         ).to(self.device, non_blocking=non_blocking)
@@ -377,6 +380,9 @@ class RunModel:
             slot_mapping,
             None,
             block_tables,
+            cu_seqlens_q_host=cu_seqlens_q_host,
+            cu_seqlens_k_host=cu_seqlens_k_host,
+            slot_mapping_host=slot_mapping_host,
         )
         return input_ids, positions
 
@@ -399,6 +405,8 @@ class RunModel:
 
         block_tables = self.prepare_block_tables(seqs)
 
+        context_lens_host = tuple(context_lens)
+        slot_mapping_host = tuple(slot_mapping)
         input_ids = torch.tensor(
             input_ids, dtype=torch.int64, pin_memory=pin_memory
         ).to(self.device, non_blocking=non_blocking)
@@ -417,6 +425,8 @@ class RunModel:
             slot_mapping=slot_mapping,
             context_lens=context_lens,
             block_tables=block_tables,
+            context_lens_host=context_lens_host,
+            slot_mapping_host=slot_mapping_host,
         )
         return input_ids, positions
 
