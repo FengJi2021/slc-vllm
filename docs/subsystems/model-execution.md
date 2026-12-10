@@ -26,10 +26,11 @@ With `tensor_parallel_size > 1`, rank 0 sends each call to the other ranks
 over shared memory (`write_shm` / `loop`).
 
 `Context` may also receive the original host tuples as `cu_seqlens_q_host`,
-`cu_seqlens_k_host`, `context_lens_host` and `slot_mapping_host`. Input
-preparation should supply these before converting its lists to device tensors.
-Fallback attention otherwise copies each needed metadata tensor once per
-context, then shares the host values and cache-write runs across layers.
+`cu_seqlens_k_host`, `context_lens_host`, `slot_mapping_host` and
+`block_tables_host`. Input preparation supplies host lengths and slots
+before making device tensors. Production fallback decode still copies the
+block table from device once per step; the context shares that host copy and
+the resulting cache runs across layers.
 Metadata and its tensors are immutable within a step; create a new context
 when lengths or mappings change. CUDA flash/Triton paths keep using device
 metadata, including graph capture.
@@ -50,7 +51,7 @@ single request with that config does not reach the default threshold.
 | Device | Prefill | Decode | KV write |
 | --- | --- | --- | --- |
 | CUDA + flash-attn | `flash_attn_varlen_func` | `flash_attn_with_kvcache` | Triton `store_kvcache` |
-| MPS / CPU | `F.scaled_dot_product_attention`, chunked for long prompts | SDPA over the gathered cache | Slice copy per contiguous slot run |
+| MPS / CPU | `F.scaled_dot_product_attention`, chunked for long prompts | SDPA over slices of the cache | Slice copy per contiguous slot run |
 
 These backends live in [layers/attention.py](../../dvllm/layers/attention.py).
 Without flash-attn, CUDA also uses the SDPA fallback; its KV write uses
@@ -64,6 +65,14 @@ rewrites the whole cache layer, which made decode several times slower on Qwen3-
 physical slot; nonnegative slots must be unique within the step. The fallback rejects a slot outside either cache before writing
 any rows. The cache
 layout is contiguous `[num_blocks, block_size, num_kv_heads, head_dim]`.
+
+Fallback decode reads each history as slices of neighbouring pages
+(`Context.history_runs`), because freed pages are reused in reverse order and
+a history is rarely one run. Pages required by the history must be within
+both caches; unused padding entries do not count. Block tables and context
+lengths must each have one entry per decode query. Query heads that share a KV head are passed to
+SDPA as extra query rows, so KV heads are never repeated. This works only for
+a single unmasked token; prefill still repeats them.
 
 For prefill, `cu_seqlens_q` counts fresh queries and `cu_seqlens_k` counts
 full histories through the current scheduled suffix. Their per-sequence

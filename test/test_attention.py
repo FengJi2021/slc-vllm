@@ -114,24 +114,81 @@ class AttentionReference(unittest.TestCase):
         )
 
     def test_decode_matches_dense_history_with_different_lengths(self):
-        tables, lengths = [[6, 2, 4], [3, 7, -1]], [10, 5]
-        queries, keys, values, slots, expected = [], [], [], [], []
-        for table, length in zip(tables, lengths):
-            k, v, q = self.rand(length), self.rand(length), self.rand(1, 4)
-            self.seed_cache(table, k, v, length - 1)
-            slots += self.slots(table, length - 1, length)
-            queries.append(q)
-            keys.append(k[-1:])
-            values.append(v[-1:])
-            expected.append(self.reference(q, k, v, length - 1))
-        set_context(
-            False,
-            slot_mapping=torch.tensor(slots, device=self.device),
-            context_lens=torch.tensor(lengths, device=self.device),
-            block_tables=torch.tensor(tables, device=self.device),
+        lengths = [10, 5]
+        for tables in (
+            [[6, 2, 4], [3, 7, -1]],  # scattered pages
+            [[1, 2, 3], [5, 6, -1]],  # one contiguous run
+            [[7, 6, 5], [1, 0, -1]],  # reused pages, in reverse
+        ):
+            with self.subTest(tables=tables):
+                self.attn.k_cache.fill_(float("nan"))
+                self.attn.v_cache.fill_(float("nan"))
+                queries, keys, values, slots, expected = [], [], [], [], []
+                for table, length in zip(tables, lengths):
+                    k, v, q = self.rand(length), self.rand(length), self.rand(1, 4)
+                    self.seed_cache(table, k, v, length - 1)
+                    slots += self.slots(table, length - 1, length)
+                    queries.append(q)
+                    keys.append(k[-1:])
+                    values.append(v[-1:])
+                    expected.append(self.reference(q, k, v, length - 1))
+                set_context(
+                    False,
+                    slot_mapping=torch.tensor(slots, device=self.device),
+                    context_lens=torch.tensor(lengths, device=self.device),
+                    block_tables=torch.tensor(tables, device=self.device),
+                )
+                actual = self.attn(
+                    torch.cat(queries), torch.cat(keys), torch.cat(values)
+                )
+                torch.testing.assert_close(
+                    actual, torch.cat(expected), atol=2e-6, rtol=2e-5
+                )
+
+    def test_decode_rejects_mismatched_metadata_batch_sizes(self):
+        q = self.rand(2, 4)
+        k_cache = torch.zeros_like(self.attn.k_cache)
+        v_cache = torch.zeros_like(self.attn.v_cache)
+        for lengths, tables in (
+            ([1, 1], [[0]]),              # missing block-table row
+            ([1], [[0], [1]]),            # missing context length
+            ([1], [[0]]),                 # both metadata arrays too short
+            ([1, 1], [[0], [1], [2]]),   # extra block-table row
+            ([1, 1, 1], [[0], [1], [2]]),
+        ):
+            with self.subTest(lengths=lengths, tables=tables):
+                ctx = Context(
+                    context_lens=torch.tensor(lengths, device=self.device),
+                    block_tables=torch.tensor(tables, device=self.device),
+                )
+                with self.assertRaisesRegex(ValueError, "batch size"):
+                    self.attn._fallback_decode_attention(q, k_cache, v_cache, ctx)
+
+    def test_decode_rejects_an_invalid_earlier_history_page(self):
+        q = self.rand(1, 4)
+        for k_pages, v_pages in ((2, 2), (3, 2), (2, 3)):
+            k_cache = torch.zeros(k_pages, 4, 2, 4, device=self.device)
+            v_cache = torch.zeros(v_pages, 4, 2, 4, device=self.device)
+            for page in (-1, 2):
+                with self.subTest(k_pages=k_pages, v_pages=v_pages, page=page):
+                    ctx = Context(
+                        context_lens=torch.tensor([5], device=self.device),
+                        block_tables=torch.tensor([[page, 0]], device=self.device),
+                    )
+                    with self.assertRaisesRegex(IndexError, "history page"):
+                        self.attn._fallback_decode_attention(q, k_cache, v_cache, ctx)
+
+    def test_history_runs_merge_neighbouring_pages(self):
+        ctx = Context(
+            context_lens=torch.tensor([10, 5, 4, 0]),
+            block_tables=torch.tensor(
+                [[1, 2, 5], [3, 2, -1], [0, -1, -1], [0, 0, 0]]
+            ),
         )
-        actual = self.attn(torch.cat(queries), torch.cat(keys), torch.cat(values))
-        torch.testing.assert_close(actual, torch.cat(expected), atol=2e-6, rtol=2e-5)
+        self.assertEqual(
+            ctx.history_runs(4, 6),
+            (((4, 12), (20, 22)), ((12, 16), (8, 9)), ((0, 4),), ((0, 0),)),
+        )
 
     def test_empty_cache_warmup_and_chunked_fresh_prefill(self):
         self.attn.k_cache = self.attn.v_cache = torch.tensor([], device=self.device)
@@ -181,6 +238,7 @@ class AttentionReference(unittest.TestCase):
             context_lens_host=(3,),
             block_tables=torch.tensor([[0]], device=self.device),
             slot_mapping=torch.tensor([2], device=self.device),
+            block_tables_host=([0],),
             slot_mapping_host=(2,),
         )
         with (

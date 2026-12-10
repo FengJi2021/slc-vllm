@@ -179,22 +179,34 @@ class Attention(nn.Module):
             )
         return out_chunks[0] if len(out_chunks) == 1 else torch.cat(out_chunks, dim=2)
 
+    @staticmethod
+    def _read_history(cache, runs):
+        """One sequence's history as [1, kv_heads, length, head_dim]."""
+        # Slices avoid indexing whole pages. Transposing before the cat leaves
+        # a contiguous result, so SDPA doesn't copy the history a second time.
+        flat = cache.flatten(0, 1)
+        parts = [flat[start:end].transpose(0, 1) for start, end in runs]
+        history = parts[0] if len(parts) == 1 else torch.cat(parts, dim=1)
+        return history.unsqueeze(0)
+
     def _fallback_decode_attention(self, q, k_cache, v_cache, context):
-        # Input preparation supplies host lengths, or legacy callers copy once
-        # per Context, avoiding per-sequence synchronization in every layer.
-        lengths = context.host_values("context_lens")
+        # Decode input preparation leaves the block table on device; the
+        # Context copies it once and shares the validated runs across layers.
+        num_blocks = min(k_cache.size(0), v_cache.size(0))
+        histories = context.history_runs(k_cache.size(1), num_blocks)
+        if len(histories) != q.size(0):
+            raise ValueError("decode queries and KV histories must have the same batch size")
         outs = []
-        for i, length in enumerate(lengths):
-            k_i, v_i = self._gather_cache(
-                k_cache, v_cache, context.block_tables[i], length
+        for i, runs in enumerate(histories):
+            # Query heads that share a KV head become extra query rows of that
+            # head. Decode has one token and no mask, so this equals repeating
+            # the KV heads without copying the whole history per group.
+            out = sdpa(
+                q[i].reshape(1, self.num_kv_heads, -1, self.head_dim),
+                self._read_history(k_cache, runs),
+                self._read_history(v_cache, runs),
+                self.scale,
             )
-            k_i = k_i.permute(1, 0, 2).unsqueeze(0)
-            v_i = v_i.permute(1, 0, 2).unsqueeze(0)
-            if self.num_heads != self.num_kv_heads:
-                factor = self.num_heads // self.num_kv_heads
-                k_i = k_i.repeat_interleave(factor, dim=1)
-                v_i = v_i.repeat_interleave(factor, dim=1)
-            out = sdpa(q[i].unsqueeze(0).unsqueeze(2), k_i, v_i, self.scale)
             outs.append(out.reshape(self.num_heads, self.head_dim))
         return torch.stack(outs, dim=0)
 
