@@ -68,7 +68,17 @@ def release_memory(device):
 
 
 def engine_root():
-    return Path(os.environ.get("SLC_ENGINE_ROOT", HARNESS_ROOT)).expanduser().resolve()
+    root = Path(os.environ.get("SLC_ENGINE_ROOT", HARNESS_ROOT)).expanduser().resolve()
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+    except (OSError, subprocess.CalledProcessError):
+        top = ""
+    if not top or Path(top).resolve() != root:
+        raise SystemExit(f"SLC_ENGINE_ROOT must be a Git worktree root: {root}")
+    return root
 
 
 def metadata(config):

@@ -61,7 +61,23 @@ class Matrix(unittest.TestCase):
 class EngineCheckout(unittest.TestCase):
     def test_invalid_engine_checkout_cannot_fall_back_to_harness(self):
         with tempfile.TemporaryDirectory() as directory:
+            subprocess.run(["git", "init", "-q", directory], check=True)
             run = subprocess.run([sys.executable, str(local_verify.ROOT / "test/parity.py"), "--help"],
                                  env={**os.environ, "SLC_ENGINE_ROOT": directory}, capture_output=True, text=True)
             self.assertNotEqual(run.returncode, 0)
             self.assertIn("does not resolve inside the selected engine checkout", run.stderr)
+
+    def test_nested_checkout_rejected_before_selected_package_import(self):
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            subprocess.run(["git", "init", "-q", str(repo)], check=True)
+            nested = repo / "different-engine"
+            package = nested / "dvllm"
+            package.mkdir(parents=True)
+            (package / "__init__.py").write_text("raise RuntimeError('selected package was imported')\n")
+            run = subprocess.run([sys.executable, str(local_verify.ROOT / "test/parity.py"), "--help"],
+                                 env={**os.environ, "SLC_ENGINE_ROOT": str(nested)},
+                                 capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("SLC_ENGINE_ROOT must be a Git worktree root", run.stderr)
+            self.assertNotIn("selected package was imported", run.stderr)

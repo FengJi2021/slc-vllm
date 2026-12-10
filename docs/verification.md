@@ -7,7 +7,7 @@ a Mac. A result covers only the model, device and mode that ran.
 | --- | --- |
 | Is the output correct? | `uv run python test/parity.py --device mps` |
 | Is it correct for the supported local checkpoints? | `uv run python tools/local_verify.py` |
-| How fast is mlx-lm on the same prompts? | `python test/reference_mlx.py --output mlx.json`, in an environment with mlx-lm |
+| What are mlx-lm’s streaming timings on the same prompts? | `python test/reference_mlx.py --output mlx.json`, in an environment with mlx-lm |
 | How does throughput change with batch size? | `uv run python test/benchmark.py --device mps` |
 | What is the single-request engine latency? | `uv run python test/benchmark_latency.py --device mps --output result.json` |
 
@@ -43,7 +43,8 @@ block could go unnoticed.
 
 An engine that lacks a requested feature exits with status 2, which is not a
 pass. To check another checkout with these scripts, set `SLC_ENGINE_ROOT` to
-its path. Parity rejects a package that resolves outside that checkout.
+its Git worktree root, not a subdirectory. Parity rejects a package that
+resolves outside that checkout.
 
 `tools/local_verify.py` runs serial parity for each model and device in
 `config/verification.json`. It doesn't download models. The default matrix
@@ -54,3 +55,9 @@ recorded as failed in the summary, never as an older passing result.
 
 The throughput benchmark includes every generated token in total tok/s. Its
 separate decode rate excludes the first token produced by prefill.
+
+`test/reference_mlx.py` reports streaming-generator timing, not a matched
+engine-step comparison with `test/benchmark_latency.py`. MLX schedules the
+next token before yielding the first token; the remaining-yield rate times
+through iterator exhaustion and synchronization, including the final
+lookahead. The JSON names those boundaries and records them under `timing`.

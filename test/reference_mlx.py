@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Measure mlx-lm on the workload of test/benchmark_latency.py (PR #5).
+"""Time the MLX generator on the same prompts as benchmark_latency.py.
 
+These are streaming-generator timings, not matched engine-step timings.
 Run it in an environment that has mlx-lm, not this repo's:
 
-    python test/reference_mlx.py --output /tmp/mlx.json
+    python test/reference_mlx.py --output mlx.json
 """
 import argparse
 from pathlib import Path
@@ -20,6 +21,12 @@ from mlx_lm.generate import generate_step
 from mlx_lm.sample_utils import make_sampler
 
 MAX_TOKENS = 64
+TIMING = {
+    "mode": "mlx_generate_step_stream",
+    "first_yield": "Includes scheduling the next token before yielding the first token.",
+    "remaining_yields": "Ends after iterator exhaustion and synchronization, including final lookahead work.",
+    "comparison": "Not matched to the synchronized dvllm engine-step timing boundary.",
+}
 
 
 def build_prompt(tokenizer, length):
@@ -39,16 +46,18 @@ def run_trial(model, ids):
     mx.reset_peak_memory()
     start = time.perf_counter()
     first, count = None, 0
-    # generate_step computes the next token ahead of time, so synchronizing at
-    # the first yield would charge that extra work to TTFT.
+    # The generator schedules the next token before yielding each token.
+    # The first yield is a streaming boundary, not the end of prefill alone.
     for _ in generate_step(mx.array(ids), model, max_tokens=MAX_TOKENS, sampler=make_sampler(temp=0)):
         first = first or time.perf_counter()
         count += 1
     mx.synchronize()
     end = time.perf_counter()
     mx.clear_cache()
-    return {"ttft_s": first - start, "prefill_tps": len(ids) / (first - start),
-            "decode_tps": (count - 1) / (end - first), "peak_memory_bytes": mx.get_peak_memory()}
+    if count != MAX_TOKENS:
+        raise RuntimeError(f"expected {MAX_TOKENS} yielded tokens, got {count}")
+    return {"first_yield_s": first - start, "prompt_tokens_per_first_yield_s": len(ids) / (first - start),
+            "remaining_yield_tps": (count - 1) / (end - first), "peak_memory_bytes": mx.get_peak_memory()}
 
 
 def main():
@@ -56,6 +65,7 @@ def main():
     ap.add_argument("--model", default="~/huggingface/Qwen3-0.6B")
     ap.add_argument("--output", required=True)
     args = ap.parse_args()
+    evidence = metadata(vars(args))
     rows = []
     with verification_lock():
         model, tokenizer = load(str(Path(args.model).expanduser()))
@@ -66,7 +76,7 @@ def main():
             mean = {key: statistics.mean(t[key] for t in trials) for key in trials[0]}
             rows.append({"prompt_tokens": len(ids), "trials": trials, "mean": mean})
             print(len(ids), mean, flush=True)
-    write_evidence(args.output, {**metadata(vars(args)), "rows": rows})
+    write_evidence(args.output, {**evidence, "timing": TIMING, "rows": rows})
 
 
 if __name__ == "__main__":
