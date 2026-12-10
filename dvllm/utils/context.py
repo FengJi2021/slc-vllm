@@ -74,7 +74,10 @@ class Context:
         if self._history_layout != layout:
             histories = []
             tables = self.host_values("block_tables")
-            for table, length in zip(tables, self.host_values("context_lens")):
+            lengths = self.host_values("context_lens")
+            if tables is None or lengths is None or len(tables) != len(lengths):
+                raise ValueError("decode block tables and context lengths must have the same batch size")
+            for table, length in zip(tables, lengths):
                 runs = []
                 for offset in range(0, length, block_size):
                     page = table[offset // block_size]

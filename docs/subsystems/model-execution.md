@@ -69,7 +69,8 @@ layout is contiguous `[num_blocks, block_size, num_kv_heads, head_dim]`.
 Fallback decode reads each history as slices of neighbouring pages
 (`Context.history_runs`), because freed pages are reused in reverse order and
 a history is rarely one run. Pages required by the history must be within
-both caches; unused padding entries do not count. Query heads that share a KV head are passed to
+both caches; unused padding entries do not count. Block tables and context
+lengths must each have one entry per decode query. Query heads that share a KV head are passed to
 SDPA as extra query rows, so KV heads are never repeated. This works only for
 a single unmasked token; prefill still repeats them.
 

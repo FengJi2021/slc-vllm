@@ -145,6 +145,25 @@ class AttentionReference(unittest.TestCase):
                     actual, torch.cat(expected), atol=2e-6, rtol=2e-5
                 )
 
+    def test_decode_rejects_mismatched_metadata_batch_sizes(self):
+        q = self.rand(2, 4)
+        k_cache = torch.zeros_like(self.attn.k_cache)
+        v_cache = torch.zeros_like(self.attn.v_cache)
+        for lengths, tables in (
+            ([1, 1], [[0]]),              # missing block-table row
+            ([1], [[0], [1]]),            # missing context length
+            ([1], [[0]]),                 # both metadata arrays too short
+            ([1, 1], [[0], [1], [2]]),   # extra block-table row
+            ([1, 1, 1], [[0], [1], [2]]),
+        ):
+            with self.subTest(lengths=lengths, tables=tables):
+                ctx = Context(
+                    context_lens=torch.tensor(lengths, device=self.device),
+                    block_tables=torch.tensor(tables, device=self.device),
+                )
+                with self.assertRaisesRegex(ValueError, "batch size"):
+                    self.attn._fallback_decode_attention(q, k_cache, v_cache, ctx)
+
     def test_decode_rejects_an_invalid_earlier_history_page(self):
         q = self.rand(1, 4)
         for k_pages, v_pages in ((2, 2), (3, 2), (2, 3)):

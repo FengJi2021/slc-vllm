@@ -194,6 +194,8 @@ class Attention(nn.Module):
         # Context copies it once and shares the validated runs across layers.
         num_blocks = min(k_cache.size(0), v_cache.size(0))
         histories = context.history_runs(k_cache.size(1), num_blocks)
+        if len(histories) != q.size(0):
+            raise ValueError("decode queries and KV histories must have the same batch size")
         outs = []
         for i, runs in enumerate(histories):
             # Query heads that share a KV head become extra query rows of that
