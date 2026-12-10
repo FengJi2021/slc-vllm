@@ -10,6 +10,9 @@ class Scheduler:
         self.max_num_seqs = config.max_num_seqs
         self.max_num_batched_tokens = config.max_num_batched_tokens
         self.eos = config.eos
+        self.eos_token_ids = set(
+            config.eos if isinstance(config.eos, (list, tuple, set)) else [config.eos]
+        )
         self.block_manager = BlockManager(
             config.num_kvcache_blocks, config.kvcache_block_size
         )
@@ -130,7 +133,7 @@ class Scheduler:
         for seq, token_id in zip(seqs, token_ids):
             seq.append_token(token_id)
             if (
-                not seq.ignore_eos and token_id == self.eos
+                not seq.ignore_eos and token_id in self.eos_token_ids
             ) or seq.num_completion_tokens == seq.max_tokens:
                 seq.status = SequenceStatus.FINISHED
                 self.block_manager.deallocate(seq)

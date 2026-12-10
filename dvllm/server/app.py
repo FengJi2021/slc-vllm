@@ -173,11 +173,11 @@ def create_app(
     app = FastAPI(title="dvllm OpenAI-compatible server", lifespan=lifespan)
     tokenizer = worker.tokenizer
     created = int(time.time())
-    stop_token_ids = {
-        i
-        for i in [tokenizer.eos_token_id, *tokenizer.convert_tokens_to_ids(["<|im_end|>", "<|endoftext|>"])]
-        if isinstance(i, int) and i >= 0
-    }
+    eos = worker.scheduler.eos
+    stop_token_ids = set(eos if isinstance(eos, (tuple, list, set)) else [eos])
+    if isinstance(tokenizer.eos_token_id, int):
+        stop_token_ids.add(tokenizer.eos_token_id)
+    stop_token_ids = {i for i in stop_token_ids if isinstance(i, int) and i >= 0}
 
     @app.exception_handler(APIError)
     async def _api_error(_, exc: APIError):

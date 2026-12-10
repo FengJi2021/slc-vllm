@@ -5,7 +5,7 @@ from multiprocessing.synchronize import Event
 from multiprocessing.shared_memory import SharedMemory
 
 from dvllm.config import Config
-from dvllm.models.qwen3_v2 import Qwen3ForCausalLM_V2
+from dvllm.utils.model_registry import create_model
 from dvllm.utils.context import set_context, get_context, reset_context
 from dvllm.utils.loader import load_model
 from dvllm.layers.sampler import Sampler
@@ -51,6 +51,7 @@ class RunModel:
         # 3. 保存默认 dtype / device
         # ------------------------
         default_dtype = torch.get_default_dtype()
+        default_device = torch.get_default_device()
         torch.set_default_dtype(hf_config.torch_dtype)
         if self.device.type == "cuda":
             torch.set_default_device("cuda")
@@ -62,8 +63,16 @@ class RunModel:
         # ------------------------
         # 4. 构建模型并加载权重
         # ------------------------
-        self.model = Qwen3ForCausalLM_V2(hf_config).to(self.device)
-        load_model(self.model, config.model, device=self.device)
+        try:
+            self.model = create_model(hf_config).to(self.device)
+            if not getattr(self.model, "supports_cuda_graphs", True):
+                self.enforce_eager = True
+            load_model(self.model, config.model, device=self.device)
+        except Exception:
+            # Architecture/shape failures must not contaminate the next startup.
+            torch.set_default_device(default_device)
+            torch.set_default_dtype(default_dtype)
+            raise
 
         # 如果用户通过环境变量要求某些层开启 debug 打点（用于逐层对比）
         # 格式: DV_DEBUG_LAYERS="25,26,27" 或者 "25-27"
