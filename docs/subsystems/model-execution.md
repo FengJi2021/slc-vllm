@@ -57,8 +57,8 @@ query row explicitly.
 Qwen2 sliding-window layers keep global KV positions and use causal SDPA
 with local masks instead of Flash Attention. The window limits the key/value
 inputs to SDPA; the paged cache still gathers the full history and expands it
-across query heads before slicing. Qwen3 only supports full-attention layers
-and rejects configurations that request sliding layers.
+across query heads before slicing. Qwen3 rejects configurations that request
+sliding attention or an MLP activation other than SiLU.
 
 On MPS, the block requests chunking when the flattened prefill length
 exceeds `chunked_threshold` (4096 by default); `Attention` implements it in

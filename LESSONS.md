@@ -48,12 +48,14 @@ else into its output.**
   `[0]` (PR #8 review). Test both forms and fall back only on `None`.
 - Seen 1× (2026-12-09).
 
-**Validate the attention layers the checkpoint actually requests.**
+**Validate config options that change model numerics.**
 - PR #7 accepted Qwen3 sliding-window configs but built full attention in
   every layer, so a valid checkpoint could silently disagree with HF.
 - Check resolved `layer_types`, not just window flags or sizes: those fields
   can be set even when every layer uses full attention. Test both cases.
-- Seen 1× (2026-12-09).
+- A later review found that Qwen3 accepted GELU but used SiLU. Reject config
+  options a fixed implementation cannot honor, and test the supported default.
+- Seen 2× (PR #7).
 
 ## Cache coverage
 

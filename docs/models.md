@@ -9,7 +9,7 @@ floating dtype; inference uses frequencies derived from the config instead.
 
 | Family | `model_type` | Implementation coverage | Checkpoint certification in this change |
 | --- | --- | --- | --- |
-| Qwen3 dense | `qwen3` | Full attention only; Q/K norm and fused QKV, with config-sized heads and RMS epsilon | Published 0.6B and 1.7B checkpoints passed CPU and MPS greedy parity against HF CPU. The 4B config passed a parameter shape check. |
+| Qwen3 dense | `qwen3` | Full attention and SiLU only; Q/K norm and fused QKV, with config-sized heads and RMS epsilon | Published 0.6B and 1.7B checkpoints passed CPU and MPS greedy parity against HF CPU. The 4B config passed a parameter shape check. |
 | Qwen2 / Qwen2.5 dense | `qwen2` | Biased Q/K/V, unbiased output projection, tied/untied heads | Published Qwen2.5-0.5B-Instruct passed same-device CPU and MPS greedy parity. The MPS comparison against HF CPU has one failing case. |
 | Llama, including Llama 3.2 text | `llama` | Standard, linear and Llama3 scaled RoPE, with tied/untied heads | Published SmolLM2-360M-Instruct (`model_type: llama`) passed CPU and MPS greedy parity against HF CPU. Meta's gated Llama weights, and scaled RoPE on published weights, have not been run. |
 

@@ -440,6 +440,21 @@ class Registry(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Quantized"):
             create_model(config)
 
+    def test_qwen3_rejects_non_silu_activation(self):
+        _, config = next(tiny_configs())
+        self.assertEqual(config.hidden_act, "silu")
+        self.assertEqual(len(create_model(config).layers), config.num_hidden_layers)
+        config.hidden_act = "gelu"
+        with self.assertRaisesRegex(ValueError, "Qwen3.*hidden_act.*gelu"):
+            create_model(config)
+
+    def test_other_dense_families_allow_gelu(self):
+        for name, config in tiny_configs():
+            if name in {"qwen2", "llama"}:
+                with self.subTest(model_type=name):
+                    config.hidden_act = "gelu"
+                    self.assertEqual(len(create_model(config).layers), config.num_hidden_layers)
+
     def test_qwen3_sliding_layers_are_rejected(self):
         for options in (
             {"max_window_layers": 1},

@@ -41,6 +41,9 @@ def create_model(config):
         raise ValueError(
             "RoPE needs an even head_dim and query heads divisible by KV heads"
         )
+    hidden_act = getattr(config, "hidden_act", "silu")
+    if model_type == "qwen3" and hidden_act != "silu":
+        raise ValueError(f"Qwen3 supports only hidden_act='silu'; got {hidden_act!r}")
     # HF resolves window flags and explicit overrides into per-layer types.
     layer_types = getattr(config, "layer_types", None) or ()
     if model_type == "qwen3" and "sliding_attention" in layer_types:
