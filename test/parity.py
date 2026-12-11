@@ -13,6 +13,7 @@ Set SLC_ENGINE_ROOT to check the engine in another checkout. Exit status: 0
 passed, 1 failed, 2 the engine lacks the requested feature.
 """
 import argparse
+import importlib.util
 from dataclasses import dataclass
 import os
 from pathlib import Path
@@ -24,12 +25,16 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 # Import the harness's own tools before the engine checkout joins the path.
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from tools.verification import (Unsupported, close_engine, engine_root, metadata, native_prompt,
-                                release_memory, use_engine_checkout, verification_lock,
-                                write_evidence)
+                                release_memory, verification_lock, write_evidence)
 
-# Check the requested checkout before importing any engine module.
+# Python can fall through to the harness or an installed engine if the
+# requested checkout has no package. Reject that before importing any engine.
 ENGINE_ROOT = engine_root()
-use_engine_checkout(ENGINE_ROOT)
+sys.path.insert(0, str(ENGINE_ROOT))
+engine_spec = importlib.util.find_spec("dvllm")
+if not (engine_spec and engine_spec.origin and
+        Path(engine_spec.origin).resolve().is_relative_to(ENGINE_ROOT / "dvllm")):
+    raise SystemExit(f"dvllm does not resolve inside the selected engine checkout: {ENGINE_ROOT}")
 
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer

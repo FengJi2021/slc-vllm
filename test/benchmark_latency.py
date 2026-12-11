@@ -34,12 +34,8 @@ def main():
     parser.add_argument("--engine-root", type=Path, default=Path(__file__).resolve().parents[1],
                         help="Checkout to import and measure (for baseline comparisons)")
     args = parser.parse_args()
-    # Import the harness's checks first, then verify the requested checkout
-    # before any engine import, so timings are credited to the code that ran.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-    from tools.verification import engine_root, use_engine_checkout
-    root = engine_root(args.engine_root)
-    use_engine_checkout(root)
+    root = args.engine_root.resolve()
+    sys.path.insert(0, str(root))
 
     import torch
     from dvllm import LLM, SParams

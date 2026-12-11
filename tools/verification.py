@@ -5,7 +5,6 @@ from datetime import datetime, timezone
 import fcntl
 import gc
 import importlib.metadata
-import importlib.util
 import json
 import os
 from pathlib import Path
@@ -68,15 +67,8 @@ def release_memory(device):
         torch.cuda.empty_cache()
 
 
-def engine_root(path=None):
-    """The engine checkout to measure: SLC_ENGINE_ROOT, or ``path`` if given.
-
-    It must be a Git worktree root, so the commit recorded with the evidence is
-    the commit of the code that ran (a nested directory reports its parent's).
-    """
-    name = "SLC_ENGINE_ROOT" if path is None else "Engine root"
-    source = os.environ.get("SLC_ENGINE_ROOT", HARNESS_ROOT) if path is None else path
-    root = Path(source).expanduser().resolve()
+def engine_root():
+    root = Path(os.environ.get("SLC_ENGINE_ROOT", HARNESS_ROOT)).expanduser().resolve()
     try:
         top = subprocess.check_output(
             ["git", "-C", str(root), "rev-parse", "--show-toplevel"],
@@ -85,20 +77,8 @@ def engine_root(path=None):
     except (OSError, subprocess.CalledProcessError):
         top = ""
     if not top or Path(top).resolve() != root:
-        raise SystemExit(f"{name} must be a Git worktree root: {root}")
+        raise SystemExit(f"SLC_ENGINE_ROOT must be a Git worktree root: {root}")
     return root
-
-
-def use_engine_checkout(root):
-    """Put ``root`` first on the import path and check dvllm resolves inside it.
-
-    Python can fall through to the harness or an installed engine if the
-    checkout has no package. Call this before importing any engine module.
-    """
-    sys.path.insert(0, str(root))
-    spec = importlib.util.find_spec("dvllm")
-    if not (spec and spec.origin and Path(spec.origin).resolve().is_relative_to(root / "dvllm")):
-        raise SystemExit(f"dvllm does not resolve inside the selected engine checkout: {root}")
 
 
 def metadata(config):
