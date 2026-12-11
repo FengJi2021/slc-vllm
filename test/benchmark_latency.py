@@ -8,6 +8,7 @@ import argparse
 import atexit
 import fcntl
 import gc
+import importlib.util
 import json
 from pathlib import Path
 import platform
@@ -26,6 +27,29 @@ def hardware():
     return chip, memory
 
 
+def check_engine_root(path):
+    """Return the checkout to measure, or exit if timings could be misattributed.
+
+    The result records the commit of ``--engine-root``. A nested directory
+    would report its enclosing repository's commit, and a checkout without a
+    package would fall through to another dvllm on the path. Run this before
+    importing any engine module.
+    """
+    root = Path(path).expanduser().resolve()
+    try:
+        top = subprocess.check_output(["git", "-C", str(root), "rev-parse", "--show-toplevel"],
+                                      stderr=subprocess.DEVNULL, text=True).strip()
+    except (OSError, subprocess.CalledProcessError):
+        top = ""
+    if not top or Path(top).resolve() != root:
+        raise SystemExit(f"--engine-root must be a Git worktree root: {root}")
+    sys.path.insert(0, str(root))
+    spec = importlib.util.find_spec("dvllm")
+    if not (spec and spec.origin and Path(spec.origin).resolve().is_relative_to(root / "dvllm")):
+        raise SystemExit(f"dvllm does not resolve inside --engine-root: {root}")
+    return root
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=Path.home() / "huggingface/Qwen3-0.6B")
@@ -34,8 +58,7 @@ def main():
     parser.add_argument("--engine-root", type=Path, default=Path(__file__).resolve().parents[1],
                         help="Checkout to import and measure (for baseline comparisons)")
     args = parser.parse_args()
-    root = args.engine_root.resolve()
-    sys.path.insert(0, str(root))
+    root = check_engine_root(args.engine_root)
 
     import torch
     from dvllm import LLM, SParams
