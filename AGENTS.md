@@ -58,6 +58,11 @@ run** and go in the PR description.
 - **The server serializes on purpose.** `dvllm/server/worker.py` explains why
   batched serving isn't correct yet. Don't enable batching in the server
   until the batched engine path passes parity for every sequence in the batch.
+- **Verification code changes in its own PR.** `test/parity.py`,
+  `test/benchmark*.py`, `test/reference_mlx.py`, `tools/verification.py`,
+  `tools/local_verify.py` and `config/verification.json` change only in a PR
+  whose purpose is the gate itself. A feature PR must not change the gate that
+  judges it: a weakened or extended gate needs its own review.
 - **Keep it readable.** This is also a learning codebase: prefer a clear
   implementation with a comment on *why* over a clever one.
 

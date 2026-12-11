@@ -10,6 +10,7 @@ the change and the behavior before and after. Say so if behavior is unchanged. -
 - [ ] Fatal lint
 - [ ] `test/parity.py` on: cpu / mps / cuda
 - [ ] Server smoke (if `server/` or the step path changed)
+- [ ] Verification code unchanged, or this PR changes only the gate (see `AGENTS.md`)
 
 ## Performance
 
