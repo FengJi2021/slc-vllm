@@ -38,6 +38,9 @@ The model lives at `~/huggingface/Qwen3-0.6B` (`uv run python download_model.py`
 | Server smoke | `uv run slc-server --model ~/huggingface/Qwen3-0.6B` then `uv run python test/server_smoke.py` | every change to `server/` or the engine's step path |
 | Throughput | `uv run python test/benchmark.py --device mps` | every change that claims a speedup |
 
+[docs/verification.md](docs/verification.md) covers the parity modes, running every
+local checkpoint, and the lock that queues heavy jobs.
+
 CI runs the lint, parity and smoke checks on CPU (GitHub's macOS runners have
 no Metal), so **MPS results and every performance number come from a local
 run** and go in the PR description.
@@ -55,6 +58,11 @@ run** and go in the PR description.
 - **The server serializes on purpose.** `dvllm/server/worker.py` explains why
   batched serving isn't correct yet. Don't enable batching in the server
   until the batched engine path passes parity for every sequence in the batch.
+- **Verification code changes in its own PR.** `test/parity.py`,
+  `test/benchmark*.py`, `test/reference_mlx.py`, `tools/verification.py`,
+  `tools/local_verify.py` and `config/verification.json` change only in a PR
+  whose purpose is the gate itself. A feature PR must not change the gate that
+  judges it: a weakened or extended gate needs its own review.
 - **Keep it readable.** This is also a learning codebase: prefer a clear
   implementation with a comment on *why* over a clever one.
 

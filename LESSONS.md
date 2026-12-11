@@ -59,7 +59,18 @@ else into its output.**
 - Require generated tokens past the boundary; a reference that ends early
   must not silently count as coverage. Check both truncated reads and
   misplaced prefill/decode writes against the unmodified implementation.
-- Seen 1× (2026-12-02).
+- A rewrite of the parity script dropped `enable_thinking=False`, so Qwen3
+  spent the compared tokens on reasoning instead of recalling items. Parity
+  now fails when the reference answer doesn't contain the first item.
+- Seen 2× (2026-12-03).
+
+## Verification evidence
+
+**Give each matrix run fresh evidence and check that every case ran.**
+- PR #6's review found that a failed child could leave an older pass behind,
+  or a second model with the same basename could hide the first model's
+  failure. Separate invocation directories and per-case results prevent both.
+- Seen 1× (2026-12-09).
 
 ## Batching
 

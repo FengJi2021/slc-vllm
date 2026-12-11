@@ -1,0 +1,7 @@
+{
+  "models": [
+    "~/huggingface/Qwen3-0.6B",
+    "~/huggingface/Qwen3-1.7B"
+  ],
+  "devices": ["cpu", "mps"]
+}

@@ -62,5 +62,8 @@ warmup, then the mean of three trials of 64 greedy tokens. The 2026-12-04 rows
 average two such runs per commit, alternating between the commits. Run the dvllm rows
 with `uv run python test/benchmark_latency.py --output result.json`; add
 `--engine-root <checkout>` to measure another commit. TTFT excludes
-tokenization and HTTP. Memory isn't comparable across engines: dvllm is
-sampled Metal driver allocation, mlx-lm is its allocator's peak.
+tokenization and HTTP. The MLX rows are streaming-generator timings: the
+first yield includes next-token scheduling, and the remaining-yield rate
+includes final lookahead and synchronization. They are not matched to the
+dvllm engine-step boundaries. Memory isn't comparable across engines: dvllm
+is sampled Metal driver allocation, mlx-lm is its allocator's peak.

@@ -12,6 +12,7 @@ review a change to one subsystem is in the
 | A change holds on the whole path. | Follow it from the request to the sampled token: tokenizer, scheduler, block manager, `RunModel.prepare_*`, model, sampler, server. One correct function doesn't make the step correct. |
 | A fix reaches every sibling. | CUDA and MPS/CPU paths, prefill and decode, chunked and unchunked attention, and every caller of a changed function get the same fix in the same change. |
 | A change re-derives what is built on it. | Changing a block size, a tensor layout or a config default means finding every place that assumed the old value (`config.py`, `run_model.py`, `server/cli.py`, tests). |
+| Verification code changes in its own PR. | A feature PR leaves `test/parity.py`, `test/benchmark*.py`, `test/reference_mlx.py`, `tools/verification.py`, `tools/local_verify.py` and `config/verification.json` unchanged. A gate change is the whole point of its PR, so it is reviewed on its own rather than alongside the change it judges. |
 | Device-specific limits stay device-specific. | An MPS memory cap or a CUDA-only kernel is guarded by the device, and the other devices are checked unchanged. |
 
 ## Correctness

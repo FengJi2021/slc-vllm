@@ -24,13 +24,17 @@ import argparse
 import gc
 import logging
 import os
+from pathlib import Path
 import statistics
+import sys
 import time
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import torch
 
 from dvllm import LLM, SParams
 from dvllm.engine.seq import Sequence
+from tools.verification import verification_lock
 
 
 def pick_device(requested: str) -> str:
@@ -64,8 +68,8 @@ def build_prompt(tokenizer, target_len: int) -> str:
 
 
 def run_trial(llm, prompts, max_tokens, device):
-    """Run one generate() call, return (prefill_tok, decode_tok, prefill_s, decode_s)."""
-    sp = SParams(temperature=0.7, max_tokens=max_tokens)
+    """Measure one generate() call and count its prompt and output tokens."""
+    sp = SParams(temperature=0.7, max_tokens=max_tokens, ignore_eos=True)
 
     n_prompt_tokens = sum(len(llm.tokenizer.encode(p)) for p in prompts)
 
@@ -93,16 +97,17 @@ def run_trial(llm, prompts, max_tokens, device):
     RunModel.run = timed_run
     try:
         llm.scheduler.block_manager.hash_to_block_id.clear()
-        outs = llm.generate(prompts, sp, use_tqdm=False)
+        outputs = llm.generate(prompts, sp, use_tqdm=False)
     finally:
         RunModel.run = orig_run
 
-    decode_tok = sum(len(o["token_ids"]) for o in outs)
     return {
         "n_prompt_tokens": n_prompt_tokens,
+        "n_output_tokens": sum(len(out["token_ids"]) for out in outputs),
         "prefill_s": timings["prefill_s"],
         "decode_s": timings["decode_s"],
-        "decode_tok": decode_tok,
+        # Prefill produces each sequence's first token, so it isn't counted here.
+        "decode_tok": timings["decode_tok"],
         "decode_steps": timings["decode_steps"],
     }
 
@@ -221,7 +226,7 @@ def main():
             if r["decode_s"] > 0:
                 decode_tps.append(r["decode_tok"] / r["decode_s"])
                 decode_ms.append(r["decode_s"] / max(1, r["decode_steps"]) * 1000)
-            total = r["n_prompt_tokens"] + r["decode_tok"]
+            total = r["n_prompt_tokens"] + r["n_output_tokens"]
             total_tps.append(total / (r["prefill_s"] + r["decode_s"]))
 
         def fmt(vals):
@@ -241,4 +246,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with verification_lock():
+        main()
